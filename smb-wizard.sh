@@ -98,6 +98,18 @@ msg_pt() {
     dep_use_ip)      echo "varrer a rede no modo automático" ;;
     dep_use_tput)    echo "menus navegáveis por setas" ;;
     dep_use_nmblookup) echo "mostrar nomes dos servidores na varredura" ;;
+    docker_found)    echo "==> Docker detectado:" ;;
+    docker_found2)   echo "    As montagens podem ser ordenadas antes dele; o wizard pergunta na criação." ;;
+    docker_none)     echo "==> Docker não detectado." ;;
+    docker_none2)    echo "    Sem Docker não há contêiner para ordenar atrás da montagem. Se instalar" ;;
+    docker_none3)    echo "    depois, volte em Editar uma montagem -> Serviços dependentes." ;;
+    docker_sec)      echo "==> Contêineres e esta montagem" ;;
+    docker_why1)     echo "    Se algum contêiner usa esta montagem por bind mount do filesystem do host," ;;
+    docker_why2)     echo "    ele precisa iniciar só depois dela — senão sobe contra um diretório vazio e" ;;
+    docker_why3)     echo "    os arquivos parecem ter desaparecido lá dentro." ;;
+    docker_cost1)    echo "    Em troca, isto passa a depender da montagem e não inicia se ela falhar:" ;;
+    docker_q)        echo "Algum contêiner usa esta montagem pelo filesystem do host? [y/N]: " ;;
+    docker_absent1)  echo "    Docker não detectado — nenhum contêiner para ordenar." ;;
     rec_title)       echo "==> Antes de começar, três recomendações:" ;;
     rec_dhcp)        echo "    1. Se o servidor pega IP por DHCP, reserve o IP no roteador ou monte por" ;;
     rec_dhcp2)       echo "       nome. Um IP que muda quebra a montagem em silêncio no próximo boot." ;;
@@ -319,6 +331,18 @@ msg_en() {
     dep_use_ip)      echo "scanning the network in automatic mode" ;;
     dep_use_tput)    echo "arrow-key navigable menus" ;;
     dep_use_nmblookup) echo "showing server names during the scan" ;;
+    docker_found)    echo "==> Docker detected:" ;;
+    docker_found2)   echo "    Mounts can be ordered ahead of it; the wizard asks when creating one." ;;
+    docker_none)     echo "==> Docker not detected." ;;
+    docker_none2)    echo "    With no Docker there is no container to order behind the mount. If you" ;;
+    docker_none3)    echo "    install it later, come back via Edit a mount -> Dependent services." ;;
+    docker_sec)      echo "==> Containers and this mount" ;;
+    docker_why1)     echo "    If a container uses this mount as a bind mount from the host filesystem," ;;
+    docker_why2)     echo "    it must start only after it — otherwise it comes up against an empty" ;;
+    docker_why3)     echo "    directory and the files look like they vanished inside it." ;;
+    docker_cost1)    echo "    In exchange, this comes to depend on the mount and will not start if it fails:" ;;
+    docker_q)        echo "Does any container use this mount through the host filesystem? [y/N]: " ;;
+    docker_absent1)  echo "    Docker not detected — no container to order." ;;
     rec_title)       echo "==> Three recommendations before you start:" ;;
     rec_dhcp)        echo "    1. If the server gets its IP over DHCP, reserve that IP on the router or" ;;
     rec_dhcp2)       echo "       mount by name. A changing IP breaks the mount silently on the next boot." ;;
@@ -1263,6 +1287,78 @@ escolher_dependencias() {
   fi
 }
 
+# detectar_docker -> define DOCKER_UNIT com o runtime de contêiner encontrado
+# Ordenar o docker.service atrás da montagem já cobre os projetos compose, que
+# se ordenam depois dele. E ordenação não reinicia nada: RequiresMountsFor só
+# diz "depois de", então mirar o serviço inteiro aqui não tem custo.
+# Ordering docker.service behind the mount already covers compose projects,
+# which order themselves after it. And ordering restarts nothing:
+# RequiresMountsFor only says "after", so aiming at the whole service is free.
+DOCKER_UNIT=""
+detectar_docker() {
+  DOCKER_UNIT=""
+  local u
+  for u in docker.service podman.service; do
+    if systemctl cat "$u" &>/dev/null; then
+      DOCKER_UNIT="$u"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# relatar_docker: uma linha no início, informativa
+relatar_docker() {
+  echo
+  if detectar_docker; then
+    echo "$(msg docker_found) $DOCKER_UNIT"
+    msg docker_found2
+  else
+    msg docker_none
+    msg docker_none2
+    msg docker_none3
+  fi
+}
+
+# perguntar_dependencias_simples -> DEP_SERVICES
+# Versão resumida para o modo automático: uma pergunta só, em vez do menu.
+# Condensed version for the automatic mode: one question instead of the menu.
+perguntar_dependencias_simples() {
+  DEP_SERVICES=""
+  detectar_docker || true
+
+  if [[ -z "$DOCKER_UNIT" ]]; then
+    echo
+    msg docker_absent1
+    # Sem Docker ainda pode haver outro serviço consumindo o share.
+    # With no Docker there may still be another service consuming the share.
+    escolher_dependencias
+    return
+  fi
+
+  echo
+  msg docker_sec
+  echo
+  msg docker_why1
+  msg docker_why2
+  msg docker_why3
+  echo
+  msg docker_cost1
+  echo "        $DOCKER_UNIT"
+  echo
+  local ans=""
+  read -rp "$(msg docker_q)" ans
+  ans="${ans:-n}"
+  if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
+    DEP_SERVICES="$DOCKER_UNIT"
+    echo
+    echo "$(msg deps_chosen) $DEP_SERVICES"
+  else
+    echo
+    msg deps_nothing
+  fi
+}
+
 # aplicar_dependencias <escaped_unit_name> <mountpoint> <service...>
 # Escreve um drop-in RequiresMountsFor para cada serviço, de modo que ele só
 # inicie depois que a montagem estiver ativa.
@@ -1369,7 +1465,9 @@ listar_montagens() {
 # perguntar_opcoes_boot -> BOOT_MODE, MOUNT_TIMEOUT, WAIT_DEADLINE, DEP_SERVICES
 # Compartilhado pelo modo manual e pelo automático, para os dois não divergirem.
 # Shared by the manual and automatic modes so the two cannot drift apart.
+# perguntar_opcoes_boot [manual|auto]
 perguntar_opcoes_boot() {
+  local fluxo="${1:-manual}"
   echo
   msg boot_q; echo
   menu_select \
@@ -1405,7 +1503,11 @@ perguntar_opcoes_boot() {
     [[ "$WAIT_DEADLINE" =~ ^[0-9]+$ ]] && (( WAIT_DEADLINE > 0 )) || WAIT_DEADLINE=600
   fi
 
-  escolher_dependencias
+  if [[ "$fluxo" == "auto" ]]; then
+    perguntar_dependencias_simples
+  else
+    escolher_dependencias
+  fi
 }
 
 # resumo_boot -> uma linha descrevendo o modo de boot escolhido
@@ -1993,7 +2095,7 @@ criar_montagem_auto() {
   read -rp "$(msg ask_smbver)" SMB_VERSION
   SMB_VERSION="${SMB_VERSION:-3.0}"
 
-  perguntar_opcoes_boot
+  perguntar_opcoes_boot auto
 
   echo
   echo "$(msg auto_summary) ${#chosen[@]}"
@@ -2438,6 +2540,7 @@ editar_montagem() {
 # The check runs once. If something was missing, pause so it can be read before
 # the menu scrolls it away.
 verificar_dependencias || { echo; read -rp "$(msg press_enter)" _; }
+relatar_docker
 mostrar_recomendacoes
 
 while true; do

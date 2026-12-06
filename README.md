@@ -27,6 +27,7 @@ Bilingual (English / Portuguese) interactive wizard to create, list, edit and de
 - Automatic rollback if `systemctl enable --now` fails after files were already written.
 - Selectable boot behaviour: let boot continue while the share mounts in the background, or hold the boot until the remote server answers. See [Boot behaviour](#boot-behaviour).
 - Optionally waits for the server's SMB port to answer before mounting, so a NAS that boots slower than the client does not leave the mount failed. See [Waiting for a slow server](#waiting-for-a-slow-server).
+- Detects Docker on startup and says what it means either way. Automatic mode condenses the whole question into one: does a container use this mount through the host filesystem? See [Containers and the mount](#containers-and-the-mount).
 - Optionally makes other services (Docker, Home Assistant, …) start only after the share is mounted, via a `RequiresMountsFor` drop-in.
 - Edit existing mounts: change credentials, SMB protocol version, boot behaviour or dependent services, with `daemon-reload` and live remount.
 - Cleanup option that removes one or all mounts, with their units, credential files and empty mountpoint directories.
@@ -314,6 +315,50 @@ Prefer a narrow unit over a broad one where you have the choice: a drop-in on
 `docker-compose@midia.service` orders just that project behind the mount, while
 one on `docker.service` puts every container on this machine behind it.
 
+### Containers and the mount
+
+On startup the wizard reports whether a container runtime is installed:
+
+```
+==> Docker detected: docker.service
+    Mounts can be ordered ahead of it; the wizard asks when creating one.
+```
+
+```
+==> Docker not detected.
+    With no Docker there is no container to order behind the mount. If you
+    install it later, come back via Edit a mount -> Dependent services.
+```
+
+**Automatic mode** then condenses the whole dependency step into one question,
+instead of the checkbox menu:
+
+```
+==> Containers and this mount
+
+    If a container uses this mount as a bind mount from the host filesystem,
+    it must start only after it — otherwise it comes up against an empty
+    directory and the files look like they vanished inside it.
+
+    In exchange, this comes to depend on the mount and will not start if it fails:
+        docker.service
+
+Does any container use this mount through the host filesystem? [y/N]
+```
+
+Answering yes puts the drop-in on `docker.service` and nothing else. That is
+deliberately the broad unit: ordering `docker.service` behind the mount already
+covers every compose project, because those order themselves after the daemon.
+And ordering is not restarting — `RequiresMountsFor` only says *after* — so
+aiming at the whole service costs nothing here. The default is **no**, because
+the trade is real: with the drop-in in place, a mount that fails keeps Docker
+from starting at all.
+
+With no container runtime installed, automatic mode falls back to the full
+checkbox menu, since something else on the machine may still consume the share.
+**Manual mode always uses the full menu**, so a narrower target such as
+`docker-compose@midia.service` is still one keystroke away.
+
 The selection can be revisited later through *Edit a mount* → *Dependent
 services*, without recreating the mount. The menu opens with the currently
 configured services already checked, so confirming with ENTER changes nothing;
@@ -346,6 +391,7 @@ Wizard interativo bilíngue (português / inglês) para criar, listar, editar e 
 - Rollback automático se `systemctl enable --now` falhar depois que os arquivos já foram escritos.
 - Comportamento no boot selecionável: deixar o boot seguir enquanto o compartilhamento monta em segundo plano, ou segurar o boot até o servidor remoto responder. Veja [Comportamento no boot](#comportamento-no-boot).
 - Opcionalmente aguarda a porta SMB do servidor responder antes de montar, para que um NAS que liga mais devagar que o cliente não deixe a montagem falhada. Veja [Aguardando um servidor lento](#aguardando-um-servidor-lento).
+- Detecta o Docker ao iniciar e explica o que isso significa nos dois casos. O modo automático resume a questão numa pergunta só: algum contêiner usa esta montagem pelo filesystem do host? Veja [Contêineres e a montagem](#contêineres-e-a-montagem).
 - Opcionalmente faz outros serviços (Docker, Home Assistant, …) iniciarem só depois que o compartilhamento estiver montado, via drop-in `RequiresMountsFor`.
 - Edição de montagens existentes: trocar credenciais, versão do protocolo SMB, comportamento no boot ou serviços dependentes, com `daemon-reload` e remontagem ao vivo.
 - Limpeza removendo uma ou todas as montagens, com suas unidades, arquivos de credencial e diretórios vazios.
@@ -639,6 +685,49 @@ Prefira a unidade mais estreita quando tiver escolha: um drop-in em
 `docker-compose@midia.service` ordena só aquele projeto atrás da montagem,
 enquanto um em `docker.service` coloca todos os contêineres da máquina atrás
 dela.
+
+### Contêineres e a montagem
+
+Ao iniciar, o wizard informa se há um runtime de contêiner instalado:
+
+```
+==> Docker detectado: docker.service
+    As montagens podem ser ordenadas antes dele; o wizard pergunta na criação.
+```
+
+```
+==> Docker não detectado.
+    Sem Docker não há contêiner para ordenar atrás da montagem. Se instalar
+    depois, volte em Editar uma montagem -> Serviços dependentes.
+```
+
+O **modo automático** então resume todo o passo de dependências numa pergunta
+só, em vez do menu de marcação:
+
+```
+==> Contêineres e esta montagem
+
+    Se algum contêiner usa esta montagem por bind mount do filesystem do host,
+    ele precisa iniciar só depois dela — senão sobe contra um diretório vazio e
+    os arquivos parecem ter desaparecido lá dentro.
+
+    Em troca, isto passa a depender da montagem e não inicia se ela falhar:
+        docker.service
+
+Algum contêiner usa esta montagem pelo filesystem do host? [y/N]
+```
+
+Responder sim grava o drop-in no `docker.service` e em nada mais. A unidade
+larga é escolha deliberada: ordenar o `docker.service` atrás da montagem já
+cobre todos os projetos compose, porque eles se ordenam depois do daemon. E
+ordenar não é reiniciar — o `RequiresMountsFor` só diz *depois de* — então mirar
+o serviço inteiro aqui não custa nada. O padrão é **não**, porque a troca é
+real: com o drop-in no lugar, uma montagem que falha impede o Docker de iniciar.
+
+Sem runtime de contêiner instalado, o modo automático volta ao menu de marcação
+completo, já que outra coisa na máquina ainda pode consumir o compartilhamento.
+O **modo manual sempre usa o menu completo**, então um alvo mais estreito como
+`docker-compose@midia.service` continua a uma tecla de distância.
 
 A escolha pode ser revista depois em *Editar uma montagem* → *Serviços
 dependentes*, sem precisar recriar a montagem. O menu abre com os serviços já
