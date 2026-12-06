@@ -32,10 +32,11 @@ msg_pt() {
     thanks_line2)    echo "Se achou útil, considere deixar uma estrela no GitHub:" ;;
     menu_list)       echo "Listar montagens" ;;
     menu_create)     echo "Criar uma montagem" ;;
+    menu_auto)       echo "Descobrir e adicionar (automático)" ;;
     menu_edit)       echo "Editar uma montagem" ;;
     menu_delete)     echo "Excluir uma montagem" ;;
     menu_exit)       echo "Sair" ;;
-    menu_choose)     echo "Escolha [0/1/2/3/4]: " ;;
+    menu_choose)     echo "Escolha [0/1/2/3/4/5]: " ;;
     press_enter)     echo "Pressione ENTER para continuar..." ;;
     menu_invalid)    echo "Opção inválida." ;;
     leaving)         echo "Saindo." ;;
@@ -167,6 +168,26 @@ msg_pt() {
     current_deps)    echo "Serviços dependentes atuais:" ;;
     deps_none_now)   echo "(nenhum)" ;;
     deps_updating)   echo "==> Atualizando dependências de serviço..." ;;
+    auto_need_smbclient) echo "ERRO: o modo automático precisa do smbclient. Instale com: sudo apt install smbclient" ;;
+    auto_no_net)     echo "AVISO: não foi possível determinar a rede local. Informe o servidor manualmente." ;;
+    auto_scanning)   echo "==> Varrendo a rede por servidores SMB:" ;;
+    auto_scan_wait)  echo "    (leva alguns segundos)" ;;
+    auto_wide_net)   echo "    AVISO: sua rede é maior que /24; varrendo apenas a faixa do seu próprio IP." ;;
+    auto_found)      echo "    Servidores encontrados:" ;;
+    auto_pick_host)  echo "Escolha o servidor:" ;;
+    auto_manual_host) echo "Digitar o endereço manualmente" ;;
+    auto_listing)    echo "==> Listando compartilhamentos de" ;;
+    auto_shares_found) echo "    Compartilhamentos encontrados:" ;;
+    auto_list_failed) echo "ERRO: não foi possível listar os compartilhamentos. Detalhes:" ;;
+    auto_no_shares)  echo "ERRO: nenhum compartilhamento de disco visível com essas credenciais." ;;
+    auto_pick_shares) echo "Quais compartilhamentos deseja montar?" ;;
+    auto_none_chosen) echo "Nenhum compartilhamento escolhido. Nada a fazer." ;;
+    auto_ask_base)   echo "Diretório base para as montagens [$MOUNT_BASE]: " ;;
+    auto_summary)    echo "==> Resumo — montagens a criar:" ;;
+    auto_exists_mark) echo "JÁ EXISTE" ;;
+    auto_overwrite_q) echo "Sobrescrever as que já existem? (não = pular) [y/N]: " ;;
+    auto_skipping)   echo "    Pulando (já existe):" ;;
+    auto_done)       echo "Pronto. Montagens configuradas:" ;;
     deps_writing)    echo "==> Criando dependências de serviço..." ;;
     deps_written)    echo "    Dependência criada:" ;;
     deps_unknown)    echo "    AVISO: serviço não encontrado, ignorado:" ;;
@@ -195,10 +216,11 @@ msg_en() {
     thanks_line2)    echo "If you found it useful, consider leaving a star on GitHub:" ;;
     menu_list)       echo "List mounts" ;;
     menu_create)     echo "Create a mount" ;;
+    menu_auto)       echo "Discover and add (automatic)" ;;
     menu_edit)       echo "Edit a mount" ;;
     menu_delete)     echo "Delete a mount" ;;
     menu_exit)       echo "Exit" ;;
-    menu_choose)     echo "Choose [0/1/2/3/4]: " ;;
+    menu_choose)     echo "Choose [0/1/2/3/4/5]: " ;;
     press_enter)     echo "Press ENTER to continue..." ;;
     menu_invalid)    echo "Invalid option." ;;
     leaving)         echo "Leaving." ;;
@@ -330,6 +352,26 @@ msg_en() {
     current_deps)    echo "Current dependent services:" ;;
     deps_none_now)   echo "(none)" ;;
     deps_updating)   echo "==> Updating service dependencies..." ;;
+    auto_need_smbclient) echo "ERROR: automatic mode needs smbclient. Install it with: sudo apt install smbclient" ;;
+    auto_no_net)     echo "WARNING: could not determine the local network. Enter the server manually." ;;
+    auto_scanning)   echo "==> Scanning the network for SMB servers:" ;;
+    auto_scan_wait)  echo "    (takes a few seconds)" ;;
+    auto_wide_net)   echo "    WARNING: your network is larger than /24; scanning only your own IP range." ;;
+    auto_found)      echo "    Servers found:" ;;
+    auto_pick_host)  echo "Choose the server:" ;;
+    auto_manual_host) echo "Type the address manually" ;;
+    auto_listing)    echo "==> Listing shares on" ;;
+    auto_shares_found) echo "    Shares found:" ;;
+    auto_list_failed) echo "ERROR: could not list the shares. Details:" ;;
+    auto_no_shares)  echo "ERROR: no disk share is visible with these credentials." ;;
+    auto_pick_shares) echo "Which shares do you want to mount?" ;;
+    auto_none_chosen) echo "No share chosen. Nothing to do." ;;
+    auto_ask_base)   echo "Base directory for the mounts [$MOUNT_BASE]: " ;;
+    auto_summary)    echo "==> Summary — mounts to create:" ;;
+    auto_exists_mark) echo "ALREADY EXISTS" ;;
+    auto_overwrite_q) echo "Overwrite the ones that already exist? (no = skip them) [y/N]: " ;;
+    auto_skipping)   echo "    Skipping (already exists):" ;;
+    auto_done)       echo "Done. Mounts configured:" ;;
     deps_writing)    echo "==> Creating service dependencies..." ;;
     deps_written)    echo "    Dependency created:" ;;
     deps_unknown)    echo "    WARNING: service not found, skipped:" ;;
@@ -1014,6 +1056,201 @@ listar_montagens() {
 }
 
 # ╔══════════════════════════════════════════════════════════════╗
+# ║  PERGUNTAS DE BOOT / BOOT QUESTIONS                          ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+# perguntar_opcoes_boot -> BOOT_MODE, MOUNT_TIMEOUT, WAIT_DEADLINE, DEP_SERVICES
+# Compartilhado pelo modo manual e pelo automático, para os dois não divergirem.
+# Shared by the manual and automatic modes so the two cannot drift apart.
+perguntar_opcoes_boot() {
+  echo
+  msg boot_q; echo
+  menu_select \
+    "$(msg boot_opt_nowait)" \
+    "$(msg boot_opt_wait)" \
+    "$(msg boot_opt_require)"
+  BOOT_MODE="$SELECTED_INDEX"
+  (( BOOT_MODE >= 1 && BOOT_MODE <= 3 )) || BOOT_MODE=1
+
+  MOUNT_TIMEOUT=30
+  DEP_SERVICES=""
+  WAIT_DEADLINE=0
+  (( BOOT_MODE > 1 )) || return 0
+
+  (( BOOT_MODE == 3 )) && { echo; msg boot_warn_require; echo; }
+  echo
+  read -rp "$(msg ask_boot_timeout)" MOUNT_TIMEOUT
+  MOUNT_TIMEOUT="${MOUNT_TIMEOUT:-90}"
+  [[ "$MOUNT_TIMEOUT" =~ ^[0-9]+$ ]] || MOUNT_TIMEOUT=90
+
+  echo
+  msg wait_srv_hint1; echo
+  msg wait_srv_hint2; echo
+  msg wait_srv_hint3; echo
+  msg wait_srv_hint4; echo
+  echo
+  local ans=""
+  read -rp "$(msg wait_srv_q)" ans
+  ans="${ans:-y}"
+  if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
+    read -rp "$(msg ask_wait_timeout)" WAIT_DEADLINE
+    WAIT_DEADLINE="${WAIT_DEADLINE:-600}"
+    [[ "$WAIT_DEADLINE" =~ ^[0-9]+$ ]] && (( WAIT_DEADLINE > 0 )) || WAIT_DEADLINE=600
+  fi
+
+  escolher_dependencias
+}
+
+# resumo_boot -> uma linha descrevendo o modo de boot escolhido
+resumo_boot() {
+  if (( WAIT_DEADLINE > 0 )); then
+    echo "$(boot_mode_label "$BOOT_MODE") + $(msg wait_srv_lbl) (${WAIT_DEADLINE}s), TimeoutSec=${MOUNT_TIMEOUT}s"
+  else
+    echo "$(boot_mode_label "$BOOT_MODE") (TimeoutSec=${MOUNT_TIMEOUT}s)"
+  fi
+}
+
+# unidade_de <mountpoint> -> caminho do arquivo .mount correspondente
+unidade_de() {
+  echo "$UNIT_DIR/$(systemd-escape --path "$1").mount"
+}
+
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  GRAVAÇÃO DE UMA MONTAGEM / PROVISION ONE MOUNT              ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+# provisionar_montagem <server> <share> <mountpoint> <user> <pass> <domain> \
+#                      <smbver> <boot_mode> <mount_timeout> <wait_deadline> <deps>
+# Grava credencial, unidade de espera, unidade .mount e drop-ins, habilita e
+# monta. Sobrescreve sem perguntar: quem chama já confirmou. Faz rollback se a
+# montagem falhar. Devolve 0 em caso de sucesso.
+# Writes the credential, wait unit, .mount unit and drop-ins, then enables and
+# mounts. Overwrites without asking: the caller has already confirmed. Rolls
+# back if mounting fails. Returns 0 on success.
+provisionar_montagem() {
+  local server="$1" share="$2" mountpoint="$3" username="$4" password="$5"
+  local domain="$6" smbver="$7" boot_mode="$8" mount_timeout="$9"
+  local wait_deadline="${10}" deps="${11}"
+
+  local unit_name unit_file cred_file safe_server safe_share wait_unit=""
+  unit_name="$(systemd-escape --path "$mountpoint")"
+  unit_file="$UNIT_DIR/${unit_name}.mount"
+  safe_server="$(echo "$server" | tr '.: ' '---')"
+  safe_share="$(echo "$share" | tr '/ ' '--')"
+  cred_file="/etc/samba-cred-${safe_server}-${safe_share}--${unit_name}.cred"
+
+  # Pasta com conteúdo: o conteúdo some de vista enquanto estiver montado.
+  # A non-empty directory: its contents vanish from view while mounted.
+  if [[ -d "$mountpoint" ]] && [[ -n "$(ls -A "$mountpoint" 2>/dev/null)" ]]; then
+    echo
+    msg warn_nonempty; echo
+    ls -la "$mountpoint"
+    echo
+    msg warn_hidden; echo
+    echo
+    msg dir_choice; echo
+    menu_select \
+      "$(msg dir_move_short)" \
+      "$(msg dir_proceed_short)" \
+      "$(msg dir_abort_short)"
+
+    local local_backup
+    case "$SELECTED_INDEX" in
+      1)
+        local_backup="${mountpoint}-local"
+        msg moving; echo
+        sudo mkdir -p "$local_backup"
+        sudo mv "$mountpoint"/. "$local_backup"/ 2>/dev/null || true
+        echo "$(msg moved_to) $local_backup"
+        ;;
+      2) msg warn_proceed; echo ;;
+      *) msg aborted; echo; return 1 ;;
+    esac
+  fi
+
+  echo "$(msg creating_mp) $mountpoint"
+  sudo mkdir -p "$mountpoint"
+
+  echo "$(msg creating_cred) $cred_file"
+  sudo touch "$cred_file"
+  sudo chown root:root "$cred_file"
+  sudo chmod 600 "$cred_file"
+  msg writing_cred; echo
+  printf 'username=%s\npassword=%s\n' "$username" "$password" \
+    | sudo tee "$cred_file" > /dev/null
+  [[ -n "$domain" ]] && printf 'domain=%s\n' "$domain" | sudo tee -a "$cred_file" > /dev/null
+
+  if (( wait_deadline > 0 )); then
+    wait_unit="$(wait_unit_name "$unit_name")"
+    echo "$(msg generating_wait) $UNIT_DIR/$wait_unit"
+    gerar_unidade_espera "$unit_name" "$server" "$mountpoint" "$wait_deadline" > /dev/null
+  fi
+
+  echo "$(msg generating) $unit_file"
+  gerar_unidade \
+    "$unit_file" \
+    "SMB Mount $mountpoint ($share)" \
+    "//$server/$share" \
+    "$mountpoint" \
+    "credentials=$cred_file,vers=$smbver,iocharset=utf8,file_mode=0666,dir_mode=0777,noperm,_netdev" \
+    "$boot_mode" \
+    "$mount_timeout" \
+    "$wait_unit"
+
+  msg validating; echo
+  validar_unidade "$unit_file" || {
+    msg unit_error; echo
+    sudo rm -f "$unit_file"
+    [[ -n "$wait_unit" ]] && remover_unidade_espera "$unit_name" > /dev/null
+    return 1
+  }
+
+  msg reloading_sd; echo
+  sudo systemctl daemon-reload
+
+  echo "$(msg enabling) ${unit_name}.mount"
+  if ! sudo systemctl enable --now "${unit_name}.mount"; then
+    echo
+    msg enable_failed; echo
+    sudo systemctl status "${unit_name}.mount" --no-pager || true
+    echo
+    local rollback=""
+    read -rp "$(msg rollback_q)" rollback
+    rollback="${rollback:-y}"
+    if [[ "$rollback" == "y" || "$rollback" == "Y" ]]; then
+      msg rollback_doing; echo
+      sudo systemctl disable "${unit_name}.mount" 2>/dev/null || true
+      sudo rm -f "$unit_file" "$cred_file"
+      [[ -n "$wait_unit" ]] && remover_unidade_espera "$unit_name" > /dev/null
+      sudo systemctl daemon-reload
+      sudo systemctl reset-failed "${unit_name}.mount" 2>/dev/null || true
+      sudo rmdir "$mountpoint" 2>/dev/null || true
+      msg rollback_done; echo
+    else
+      msg rollback_kept; echo
+    fi
+    return 1
+  fi
+
+  if (( boot_mode > 1 )) && [[ -n "$deps" ]]; then
+    echo
+    # Divisão intencional em palavras: lista de serviços separada por espaços.
+    # Intentional word splitting: whitespace-separated service list.
+    # shellcheck disable=SC2086
+    aplicar_dependencias "$unit_name" "$mountpoint" $deps
+    sudo systemctl daemon-reload
+  fi
+
+  echo
+  msg unit_status; echo
+  sudo systemctl status "${unit_name}.mount" --no-pager || true
+
+  msg mp_contents; echo
+  ls -la "$mountpoint" || true
+  return 0
+}
+
+# ╔══════════════════════════════════════════════════════════════╗
 # ║  2. CRIAR MONTAGEM                                           ║
 # ╚══════════════════════════════════════════════════════════════╝
 
@@ -1028,7 +1265,7 @@ criar_montagem() {
   # "Invalid argument" só na hora de montar. Exigir aqui.
   # An empty share produces What=//server/ , which mount.cifs only rejects with
   # "Invalid argument" at mount time. Require it up front.
-  PASTED_SHARE=""
+  local pasted_share=""
   while true; do
     read -rp "$(msg ask_server)" SERVER
     # Aceita colagem no estilo Windows (\\servidor\share) ou UNC (//servidor/share).
@@ -1036,32 +1273,30 @@ criar_montagem() {
     SERVER="${SERVER//\\//}"
     SERVER="${SERVER#//}"; SERVER="${SERVER#/}"
     if [[ "$SERVER" == */* ]]; then
-      PASTED_SHARE="${SERVER#*/}"
+      pasted_share="${SERVER#*/}"
       SERVER="${SERVER%%/*}"
     fi
     [[ -n "$SERVER" ]] && break
     echo "$(msg server_required)"
   done
 
-  [[ -n "$PASTED_SHARE" ]] && echo "$(msg share_detected) $PASTED_SHARE"
+  [[ -n "$pasted_share" ]] && echo "$(msg share_detected) $pasted_share"
 
   while true; do
     read -rp "$(msg ask_share)" SHARE
-    SHARE="${SHARE:-$PASTED_SHARE}"
+    SHARE="${SHARE:-$pasted_share}"
     SHARE="${SHARE//\\//}"
     SHARE="${SHARE#/}"; SHARE="${SHARE%/}"
     [[ -n "$SHARE" ]] && break
     echo "$(msg share_required)"
   done
-  SHARE_ROOT="${SHARE%%/*}"
-  SHARE_SUBPATH=""
-  [[ "$SHARE" == */* ]] && SHARE_SUBPATH="${SHARE#*/}"
+  local share_root="${SHARE%%/*}"
+
   while true; do
     read -rp "$(msg ask_mount)" MOUNTPOINT
     [[ -n "$MOUNTPOINT" ]] && break
     echo "$(msg mount_required)"
   done
-
   MOUNTPOINT="$(realpath -m "$MOUNTPOINT")"
 
   read -rp "$(msg ask_user)" USERNAME
@@ -1071,85 +1306,50 @@ criar_montagem() {
   read -rp "$(msg ask_smbver)" SMB_VERSION
   SMB_VERSION="${SMB_VERSION:-3.0}"
 
-  echo
-  msg boot_q; echo
-  menu_select \
-    "$(msg boot_opt_nowait)" \
-    "$(msg boot_opt_wait)" \
-    "$(msg boot_opt_require)"
-  BOOT_MODE="$SELECTED_INDEX"
-  (( BOOT_MODE >= 1 && BOOT_MODE <= 3 )) || BOOT_MODE=1
+  perguntar_opcoes_boot
 
-  MOUNT_TIMEOUT=30
-  DEP_SERVICES=""
-  WAIT_DEADLINE=0
-  if (( BOOT_MODE > 1 )); then
-    (( BOOT_MODE == 3 )) && { echo; msg boot_warn_require; echo; }
+  local unit_file cred_file safe_server safe_share unit_name
+  unit_name="$(systemd-escape --path "$MOUNTPOINT")"
+  unit_file="$UNIT_DIR/${unit_name}.mount"
+  safe_server="$(echo "$SERVER" | tr '.: ' '---')"
+  safe_share="$(echo "$SHARE" | tr '/ ' '--')"
+  cred_file="/etc/samba-cred-${safe_server}-${safe_share}--${unit_name}.cred"
+
+  if [[ -f "$unit_file" ]]; then
     echo
-    read -rp "$(msg ask_boot_timeout)" MOUNT_TIMEOUT
-    MOUNT_TIMEOUT="${MOUNT_TIMEOUT:-90}"
-    [[ "$MOUNT_TIMEOUT" =~ ^[0-9]+$ ]] || MOUNT_TIMEOUT=90
-
-    echo
-    msg wait_srv_hint1; echo
-    msg wait_srv_hint2; echo
-    msg wait_srv_hint3; echo
-    msg wait_srv_hint4; echo
-    echo
-    read -rp "$(msg wait_srv_q)" WAIT_SRV
-    WAIT_SRV="${WAIT_SRV:-y}"
-    if [[ "$WAIT_SRV" == "y" || "$WAIT_SRV" == "Y" ]]; then
-      read -rp "$(msg ask_wait_timeout)" WAIT_DEADLINE
-      WAIT_DEADLINE="${WAIT_DEADLINE:-600}"
-      [[ "$WAIT_DEADLINE" =~ ^[0-9]+$ ]] && (( WAIT_DEADLINE > 0 )) || WAIT_DEADLINE=600
-    fi
-
-    escolher_dependencias
-  fi
-
-  UNIT_NAME="$(systemd-escape --path "$MOUNTPOINT")"
-  UNIT_FILE="$UNIT_DIR/${UNIT_NAME}.mount"
-  SAFE_SERVER="$(echo "$SERVER" | tr '.: ' '---')"
-  SAFE_SHARE="$(echo "$SHARE" | tr '/ ' '--')"
-  CRED_FILE="/etc/samba-cred-${SAFE_SERVER}-${SAFE_SHARE}--${UNIT_NAME}.cred"
-
-  if [[ -f "$UNIT_FILE" ]]; then
-    echo
-    echo "$(msg unit_exists) $UNIT_FILE"
-    read -rp "$(msg overwrite_q)" OVERWRITE
-    OVERWRITE="${OVERWRITE:-n}"
-    [[ "$OVERWRITE" == "y" || "$OVERWRITE" == "Y" ]] || { msg aborted; echo; return; }
+    echo "$(msg unit_exists) $unit_file"
+    local overwrite=""
+    read -rp "$(msg overwrite_q)" overwrite
+    overwrite="${overwrite:-n}"
+    [[ "$overwrite" == "y" || "$overwrite" == "Y" ]] || { msg aborted; echo; return; }
   fi
 
   echo
   msg summary; echo
   echo "$(msg sum_server)//$SERVER/$SHARE"
   echo "$(msg sum_mount)$MOUNTPOINT"
-  echo "$(msg sum_unit)$UNIT_FILE"
-  echo "$(msg sum_cred)$CRED_FILE"
+  echo "$(msg sum_unit)$unit_file"
+  echo "$(msg sum_cred)$cred_file"
   echo "$(msg sum_smbver)$SMB_VERSION"
   echo "$(msg sum_domain)${DOMAIN:-$(msg sum_nodomain)}"
-  if (( WAIT_DEADLINE > 0 )); then
-    echo "$(msg sum_boot)$(boot_mode_label "$BOOT_MODE") + $(msg wait_srv_lbl) (${WAIT_DEADLINE}s), TimeoutSec=${MOUNT_TIMEOUT}s"
-  else
-    echo "$(msg sum_boot)$(boot_mode_label "$BOOT_MODE") (TimeoutSec=${MOUNT_TIMEOUT}s)"
-  fi
+  echo "$(msg sum_boot)$(resumo_boot)"
   echo
-  read -rp "$(msg proceed)" CONFIRM
-  CONFIRM="${CONFIRM:-n}"
-  [[ "$CONFIRM" == "y" || "$CONFIRM" == "Y" ]] || { msg aborted; echo; return; }
+  local confirm=""
+  read -rp "$(msg proceed)" confirm
+  confirm="${confirm:-n}"
+  [[ "$confirm" == "y" || "$confirm" == "Y" ]] || { msg aborted; echo; return; }
 
   if command -v smbclient &>/dev/null; then
     local MAX_AUTH_RETRIES=3
     local attempt=1
     while true; do
       echo
-      echo "$(msg preflight_check) //$SERVER/$SHARE_ROOT"
+      echo "$(msg preflight_check) //$SERVER/$share_root"
       local PREFLIGHT_OUTPUT="" PREFLIGHT_FAILED=0
       if [[ -n "$DOMAIN" ]]; then
-        PREFLIGHT_OUTPUT="$(PASSWD="$PASSWORD" timeout 15 smbclient "//$SERVER/$SHARE_ROOT" -U "$USERNAME" -W "$DOMAIN" -c "quit" 2>&1)" || PREFLIGHT_FAILED=1
+        PREFLIGHT_OUTPUT="$(PASSWD="$PASSWORD" timeout 15 smbclient "//$SERVER/$share_root" -U "$USERNAME" -W "$DOMAIN" -c "quit" 2>&1)" || PREFLIGHT_FAILED=1
       else
-        PREFLIGHT_OUTPUT="$(PASSWD="$PASSWORD" timeout 15 smbclient "//$SERVER/$SHARE_ROOT" -U "$USERNAME" -c "quit" 2>&1)" || PREFLIGHT_FAILED=1
+        PREFLIGHT_OUTPUT="$(PASSWD="$PASSWORD" timeout 15 smbclient "//$SERVER/$share_root" -U "$USERNAME" -c "quit" 2>&1)" || PREFLIGHT_FAILED=1
       fi
       if (( PREFLIGHT_FAILED == 0 )); then
         msg preflight_ok; echo
@@ -1169,9 +1369,10 @@ criar_montagem() {
         fi
         local remaining=$((MAX_AUTH_RETRIES - attempt))
         echo "$(msg auth_attempts_left) $remaining"
-        read -rp "$(msg auth_retry_q)" RETRY
-        RETRY="${RETRY:-y}"
-        if [[ "$RETRY" == "y" || "$RETRY" == "Y" ]]; then
+        local retry=""
+        read -rp "$(msg auth_retry_q)" retry
+        retry="${retry:-y}"
+        if [[ "$retry" == "y" || "$retry" == "Y" ]]; then
           echo
           read -rp "$(msg ask_user)" USERNAME
           read -rsp "$(msg ask_pass)" PASSWORD
@@ -1195,124 +1396,315 @@ criar_montagem() {
     verificar_wait_online
   fi
 
-  # Verificar pasta com conteúdo
-  if [[ -d "$MOUNTPOINT" ]] && [[ -n "$(ls -A "$MOUNTPOINT" 2>/dev/null)" ]]; then
-    echo
-    msg warn_nonempty; echo
-    ls -la "$MOUNTPOINT"
-    echo
-    msg warn_hidden; echo
-    echo
-    msg dir_choice; echo
-    menu_select \
-      "$(msg dir_move_short)" \
-      "$(msg dir_proceed_short)" \
-      "$(msg dir_abort_short)"
-
-    case "$SELECTED_INDEX" in
-      1)
-        LOCAL_BACKUP="${MOUNTPOINT}-local"
-        msg moving; echo
-        mkdir -p "$LOCAL_BACKUP"
-        mv "$MOUNTPOINT"/. "$LOCAL_BACKUP"/ 2>/dev/null || true
-        echo "$(msg moved_to) $LOCAL_BACKUP"
-        ;;
-      2)
-        msg warn_proceed; echo
-        ;;
-      *)
-        msg aborted; echo
-        return
-        ;;
-    esac
-  fi
-
-  echo "$(msg creating_mp) $MOUNTPOINT"
-  sudo mkdir -p "$MOUNTPOINT"
-
-  echo "$(msg creating_cred) $CRED_FILE"
-  sudo touch "$CRED_FILE"
-  sudo chown root:root "$CRED_FILE"
-  sudo chmod 600 "$CRED_FILE"
-  msg writing_cred; echo
-  printf 'username=%s\npassword=%s\n' "$USERNAME" "$PASSWORD" \
-    | sudo tee "$CRED_FILE" > /dev/null
-  [[ -n "$DOMAIN" ]] && printf 'domain=%s\n' "$DOMAIN" | sudo tee -a "$CRED_FILE" > /dev/null
-
-  WAIT_UNIT=""
-  if (( WAIT_DEADLINE > 0 )); then
-    WAIT_UNIT="$(wait_unit_name "$UNIT_NAME")"
-    echo "$(msg generating_wait) $UNIT_DIR/$WAIT_UNIT"
-    gerar_unidade_espera "$UNIT_NAME" "$SERVER" "$MOUNTPOINT" "$WAIT_DEADLINE" > /dev/null
-  fi
-
-  echo "$(msg generating) $UNIT_FILE"
-  gerar_unidade \
-    "$UNIT_FILE" \
-    "SMB Mount $MOUNTPOINT ($SHARE)" \
-    "//$SERVER/$SHARE" \
-    "$MOUNTPOINT" \
-    "credentials=$CRED_FILE,vers=$SMB_VERSION,iocharset=utf8,file_mode=0666,dir_mode=0777,noperm,_netdev" \
-    "$BOOT_MODE" \
-    "$MOUNT_TIMEOUT" \
-    "$WAIT_UNIT"
-
-  msg validating; echo
-  validar_unidade "$UNIT_FILE" || {
-    msg unit_error; echo
-    sudo rm -f "$UNIT_FILE"
-    [[ -n "$WAIT_UNIT" ]] && remover_unidade_espera "$UNIT_NAME" > /dev/null
-    return
-  }
-
-  msg reloading_sd; echo
-  sudo systemctl daemon-reload
-
-  echo "$(msg enabling) ${UNIT_NAME}.mount"
-  if ! sudo systemctl enable --now "${UNIT_NAME}.mount"; then
-    echo
-    msg enable_failed; echo
-    sudo systemctl status "${UNIT_NAME}.mount" --no-pager || true
-    echo
-    read -rp "$(msg rollback_q)" ROLLBACK
-    ROLLBACK="${ROLLBACK:-y}"
-    if [[ "$ROLLBACK" == "y" || "$ROLLBACK" == "Y" ]]; then
-      msg rollback_doing; echo
-      sudo systemctl disable "${UNIT_NAME}.mount" 2>/dev/null || true
-      sudo rm -f "$UNIT_FILE" "$CRED_FILE"
-      [[ -n "$WAIT_UNIT" ]] && remover_unidade_espera "$UNIT_NAME" > /dev/null
-      sudo systemctl daemon-reload
-      sudo systemctl reset-failed "${UNIT_NAME}.mount" 2>/dev/null || true
-      sudo rmdir "$MOUNTPOINT" 2>/dev/null || true
-      msg rollback_done; echo
-    else
-      msg rollback_kept; echo
-    fi
-    return
-  fi
-
-  if (( BOOT_MODE > 1 )) && [[ -n "$DEP_SERVICES" ]]; then
-    echo
-    # Divisão intencional em palavras: lista de serviços separada por espaços.
-    # Intentional word splitting: whitespace-separated service list.
-    # shellcheck disable=SC2086
-    aplicar_dependencias "$UNIT_NAME" "$MOUNTPOINT" $DEP_SERVICES
-    sudo systemctl daemon-reload
-  fi
-
-  echo
-  msg unit_status; echo
-  sudo systemctl status "${UNIT_NAME}.mount" --no-pager || true
-
-  msg mp_contents; echo
-  ls -la "$MOUNTPOINT" || true
+  provisionar_montagem \
+    "$SERVER" "$SHARE" "$MOUNTPOINT" "$USERNAME" "$PASSWORD" "$DOMAIN" \
+    "$SMB_VERSION" "$BOOT_MODE" "$MOUNT_TIMEOUT" "$WAIT_DEADLINE" "$DEP_SERVICES" \
+    || return
 
   echo
   msg success; echo
 }
 
 # ╔══════════════════════════════════════════════════════════════╗
-# ║  3. EXCLUIR MONTAGEM                                         ║
+# ║  3. DESCOBRIR E ADICIONAR / DISCOVER AND ADD                 ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+SCAN_PORT=445
+SCAN_TIMEOUT=1
+SCAN_BATCH=48
+SCAN_PREFIX=""
+SCAN_SELF_IP=""
+SCAN_PLEN=""
+SCAN_HOSTS=()
+
+# detectar_prefixo_rede -> define SCAN_PREFIX ("192.168.68"), SCAN_SELF_IP, SCAN_PLEN
+# Define globais em vez de imprimir: chamada por substituição de comando, as
+# atribuições ficariam presas no subshell.
+# Sets globals instead of printing: called through command substitution, the
+# assignments would be trapped in the subshell.
+detectar_prefixo_rede() {
+  local iface cidr
+  SCAN_PREFIX=""; SCAN_SELF_IP=""; SCAN_PLEN=""
+  iface="$(ip -o -4 route show to default 2>/dev/null | awk '{print $5; exit}')"
+  [[ -n "$iface" ]] || return 1
+  cidr="$(ip -o -4 addr show dev "$iface" scope global 2>/dev/null | awk '{print $4; exit}')"
+  [[ "$cidr" == */* ]] || return 1
+  SCAN_SELF_IP="${cidr%%/*}"
+  SCAN_PLEN="${cidr##*/}"
+  SCAN_PREFIX="${SCAN_SELF_IP%.*}"
+}
+
+# escanear_rede <prefixo> -> SCAN_HOSTS
+# Sondagem TCP paralela com o /dev/tcp do bash: sem nmap, sem dependência nova.
+# Parallel TCP probe using bash's /dev/tcp: no nmap, no new dependency.
+escanear_rede() {
+  local base="$1" i tmp f
+  SCAN_HOSTS=()
+  tmp="$(mktemp -d)" || return 1
+  for i in $(seq 1 254); do
+    (
+      timeout "$SCAN_TIMEOUT" bash -c "exec 3<>/dev/tcp/${base}.${i}/${SCAN_PORT}" 2>/dev/null \
+        && : > "$tmp/$(printf '%03d' "$i")"
+    ) &
+    (( i % SCAN_BATCH == 0 )) && wait
+  done
+  wait
+  for f in "$tmp"/*; do
+    [[ -e "$f" ]] || continue
+    SCAN_HOSTS+=("${base}.$((10#$(basename "$f")))")
+  done
+  rm -rf "$tmp"
+}
+
+# nome_do_host <ip> -> nome amigável, ou vazio
+nome_do_host() {
+  local ip="$1" n=""
+  n="$(timeout 2 getent hosts "$ip" 2>/dev/null | awk '{print $2; exit}')" || true
+  if [[ -z "$n" ]] && command -v nmblookup &>/dev/null; then
+    n="$(timeout 3 nmblookup -A "$ip" 2>/dev/null \
+         | awk '$2 == "<00>" && $0 !~ /GROUP/ {print $1; exit}')" || true
+  fi
+  echo "${n%%.*}"
+}
+
+# listar_shares <server> <user> <pass> <domain>
+# -> SHARE_LIST, SHARE_COMMENTS, LIST_OUTPUT
+# 0 ok | 1 falha do smbclient | 2 conectou mas nenhum share de disco visível
+listar_shares() {
+  local server="$1" user="$2" pass="$3" domain="$4"
+  local out="" rc=0 kind name comment
+  local args=(-L "//$server" -g)
+  if [[ -n "$user" ]]; then args+=(-U "$user"); else args+=(-N); fi
+  [[ -n "$domain" ]] && args+=(-W "$domain")
+
+  SHARE_LIST=(); SHARE_COMMENTS=(); LIST_OUTPUT=""
+  out="$(PASSWD="$pass" timeout 20 smbclient "${args[@]}" 2>&1)" || rc=$?
+  LIST_OUTPUT="$out"
+  (( rc != 0 )) && return 1
+
+  # Saída -g: "Disk|nome|comentário". Shares administrativos (terminados em $)
+  # e impressoras ficam de fora.
+  # -g output: "Disk|name|comment". Administrative shares (ending in $) and
+  # printers are left out.
+  while IFS='|' read -r kind name comment; do
+    [[ "$kind" == "Disk" ]] || continue
+    [[ -n "$name" ]] || continue
+    [[ "$name" == *'$' ]] && continue
+    SHARE_LIST+=("$name")
+    SHARE_COMMENTS+=("$comment")
+  done <<< "$out"
+
+  (( ${#SHARE_LIST[@]} > 0 )) || return 2
+  return 0
+}
+
+# nome_pasta <share> -> nome de diretório seguro em minúsculas
+# Usa casamento de padrão do bash, não tr: o tr é orientado a bytes e picaria
+# caracteres UTF-8 (MÍDIA viraria m-dia).
+# Uses bash pattern matching rather than tr: tr is byte-oriented and would
+# mangle UTF-8 characters (MÍDIA would become m-dia).
+nome_pasta() {
+  local s="${1,,}"
+  s="${s//[^[:alnum:]._-]/-}"
+  while [[ "$s" == *--* ]]; do s="${s//--/-}"; done
+  s="${s#-}"; s="${s%-}"
+  s="${s#.}"
+  echo "${s:-share}"
+}
+
+criar_montagem_auto() {
+  if ! command -v mount.cifs &>/dev/null; then
+    msg no_cifs; echo
+    exit 1
+  fi
+  # A listagem de shares é toda feita pelo smbclient; sem ele não há modo automático.
+  # Share enumeration is entirely smbclient's job; without it there is no auto mode.
+  if ! command -v smbclient &>/dev/null; then
+    echo
+    msg auto_need_smbclient; echo
+    return
+  fi
+
+  SCAN_HOSTS=()
+  detectar_prefixo_rede || true
+  local prefix="$SCAN_PREFIX"
+
+  echo
+  if [[ -z "$prefix" ]]; then
+    msg auto_no_net; echo
+  else
+    echo "$(msg auto_scanning) ${prefix}.0/24"
+    msg auto_scan_wait; echo
+    [[ -n "$SCAN_PLEN" ]] && (( SCAN_PLEN < 24 )) && { msg auto_wide_net; echo; }
+    escanear_rede "$prefix"
+    echo "$(msg auto_found) ${#SCAN_HOSTS[@]}"
+  fi
+
+  local labels=() h nm
+  for h in ${SCAN_HOSTS[@]+"${SCAN_HOSTS[@]}"}; do
+    nm="$(nome_do_host "$h")"
+    if [[ -n "$nm" ]]; then labels+=("$h  ($nm)"); else labels+=("$h"); fi
+  done
+  local n_hosts=${#labels[@]}
+  labels+=("$(msg auto_manual_host)")
+  labels+=("$(msg cancel)")
+
+  echo
+  msg auto_pick_host; echo
+  menu_select "${labels[@]}"
+  local pick="$SELECTED_INDEX"
+  local SERVER=""
+
+  if (( pick == 0 || pick == n_hosts + 2 )); then
+    msg cancelled; echo
+    return
+  elif (( pick == n_hosts + 1 )); then
+    echo
+    while true; do
+      read -rp "$(msg ask_server)" SERVER
+      SERVER="${SERVER//\\//}"
+      SERVER="${SERVER#//}"; SERVER="${SERVER#/}"; SERVER="${SERVER%%/*}"
+      [[ -n "$SERVER" ]] && break
+      echo "$(msg server_required)"
+    done
+  else
+    SERVER="${SCAN_HOSTS[$((pick - 1))]}"
+  fi
+
+  # Credenciais, com retentativa: a própria listagem valida o login.
+  # Credentials, with retries: the listing itself validates the login.
+  local USERNAME PASSWORD DOMAIN
+  local MAX_AUTH_RETRIES=3 attempt=1 rc=0
+  while true; do
+    echo
+    read -rp "$(msg ask_user)" USERNAME
+    read -rsp "$(msg ask_pass)" PASSWORD
+    echo
+    read -rp "$(msg ask_domain)" DOMAIN
+
+    echo
+    echo "$(msg auto_listing) //$SERVER"
+    rc=0
+    listar_shares "$SERVER" "$USERNAME" "$PASSWORD" "$DOMAIN" || rc=$?
+    if (( rc == 0 )); then
+      echo "$(msg auto_shares_found) ${#SHARE_LIST[@]}"
+      break
+    fi
+
+    echo
+    if (( rc == 2 )); then
+      msg auto_no_shares; echo
+    else
+      msg auto_list_failed; echo
+      echo "$LIST_OUTPUT" | sed 's/^/    /' | head -n 5
+    fi
+    echo
+    if (( attempt >= MAX_AUTH_RETRIES )); then
+      msg auth_max_reached; echo
+      return
+    fi
+    echo "$(msg auth_attempts_left) $((MAX_AUTH_RETRIES - attempt))"
+    local retry=""
+    read -rp "$(msg auth_retry_q)" retry
+    retry="${retry:-y}"
+    [[ "$retry" == "y" || "$retry" == "Y" ]] || { msg aborted; echo; return; }
+    attempt=$((attempt + 1))
+  done
+
+  echo
+  msg auto_pick_shares; echo
+  msg deps_hint; echo
+  echo
+  local slabels=() i
+  for i in "${!SHARE_LIST[@]}"; do
+    if [[ -n "${SHARE_COMMENTS[$i]}" ]]; then
+      slabels+=("${SHARE_LIST[$i]}  —  ${SHARE_COMMENTS[$i]}")
+    else
+      slabels+=("${SHARE_LIST[$i]}")
+    fi
+  done
+  menu_multiselect "${slabels[@]}"
+
+  local chosen=()
+  for i in ${SELECTED_INDEXES[@]+"${SELECTED_INDEXES[@]}"}; do
+    chosen+=("${SHARE_LIST[$((i - 1))]}")
+  done
+  if (( ${#chosen[@]} == 0 )); then
+    echo
+    msg auto_none_chosen; echo
+    return
+  fi
+
+  echo
+  local base=""
+  read -rp "$(msg auto_ask_base)" base
+  base="$(realpath -m "${base:-$MOUNT_BASE}")"
+
+  read -rp "$(msg ask_smbver)" SMB_VERSION
+  SMB_VERSION="${SMB_VERSION:-3.0}"
+
+  perguntar_opcoes_boot
+
+  echo
+  echo "$(msg auto_summary) ${#chosen[@]}"
+  local mps=() sh mp exists=0
+  for sh in "${chosen[@]}"; do
+    mp="$base/$(nome_pasta "$sh")"
+    mps+=("$mp")
+    if [[ -f "$(unidade_de "$mp")" ]]; then
+      printf '    //%s/%s -> %s   [%s]\n' "$SERVER" "$sh" "$mp" "$(msg auto_exists_mark)"
+      exists=1
+    else
+      printf '    //%s/%s -> %s\n' "$SERVER" "$sh" "$mp"
+    fi
+  done
+  echo "$(msg sum_smbver)$SMB_VERSION"
+  echo "$(msg sum_domain)${DOMAIN:-$(msg sum_nodomain)}"
+  echo "$(msg sum_boot)$(resumo_boot)"
+
+  local overwrite_all=0 ans=""
+  if (( exists == 1 )); then
+    echo
+    read -rp "$(msg auto_overwrite_q)" ans
+    ans="${ans:-n}"
+    [[ "$ans" == "y" || "$ans" == "Y" ]] && overwrite_all=1
+  fi
+
+  echo
+  local confirm=""
+  read -rp "$(msg proceed)" confirm
+  confirm="${confirm:-n}"
+  [[ "$confirm" == "y" || "$confirm" == "Y" ]] || { msg aborted; echo; return; }
+
+  if (( BOOT_MODE > 1 )); then
+    echo
+    verificar_wait_online
+  fi
+
+  local ok=0 total=${#chosen[@]}
+  for i in "${!chosen[@]}"; do
+    sh="${chosen[$i]}"
+    mp="${mps[$i]}"
+    if (( overwrite_all == 0 )) && [[ -f "$(unidade_de "$mp")" ]]; then
+      echo
+      echo "$(msg auto_skipping) //$SERVER/$sh"
+      continue
+    fi
+    echo
+    echo "─── [$((i + 1))/$total] //$SERVER/$sh -> $mp"
+    if provisionar_montagem \
+         "$SERVER" "$sh" "$mp" "$USERNAME" "$PASSWORD" "$DOMAIN" \
+         "$SMB_VERSION" "$BOOT_MODE" "$MOUNT_TIMEOUT" "$WAIT_DEADLINE" "$DEP_SERVICES"; then
+      ok=$((ok + 1))
+    fi
+  done
+
+  echo
+  echo "$(msg auto_done) $ok/$total"
+}
+
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  4. EXCLUIR MONTAGEM                                         ║
 # ╚══════════════════════════════════════════════════════════════╝
 
 excluir_montagem() {
@@ -1452,7 +1844,7 @@ excluir_montagem() {
 }
 
 # ╔══════════════════════════════════════════════════════════════╗
-# ║  4. EDITAR MONTAGEM                                          ║
+# ║  5. EDITAR MONTAGEM                                          ║
 # ╚══════════════════════════════════════════════════════════════╝
 
 editar_montagem() {
@@ -1702,6 +2094,7 @@ while true; do
   menu_select \
     "$(msg menu_list)" \
     "$(msg menu_create)" \
+    "$(msg menu_auto)" \
     "$(msg menu_delete)" \
     "$(msg menu_edit)" \
     "$(msg menu_exit)"
@@ -1709,9 +2102,10 @@ while true; do
   case "$SELECTED_INDEX" in
     1) listar_montagens ;;
     2) criar_montagem ;;
-    3) excluir_montagem ;;
-    4) editar_montagem ;;
-    5)
+    3) criar_montagem_auto ;;
+    4) excluir_montagem ;;
+    5) editar_montagem ;;
+    6)
       echo
       msg thanks_line1; echo
       msg thanks_line2; echo

@@ -17,6 +17,7 @@ Bilingual (English / Portuguese) interactive wizard to create, list, edit and de
 
 - Detects the system language from `$LANG` and shows messages in Portuguese or English.
 - Detects immutable systems (read-only `/`, e.g. Bazzite, Silverblue, SteamOS) and suggests `/home/<user>/mnt` instead of `/mnt` as the default mount base.
+- Automatic mode: scans the local network for SMB servers, lists the shares a given login can see, and mounts several of them in one pass. See [Automatic mode](#automatic-mode).
 - Arrow-key navigable menus (`↑` / `↓` + ENTER) with numeric shortcuts (digits 1–9) and ESC / `q` to cancel. Falls back to plain numbered input when stdin is not a TTY.
 - Generates one systemd `.mount` unit per mount, with credentials stored in a separate `/etc/samba-cred-*.cred` file (mode 0600, owned by root). Credential filenames include the mountpoint, so two different mounts to the same `//server/share` do not collide.
 - Pre-flight authentication check with `smbclient` before writing any files. Distinguishes bad credentials, unreachable host and non-existent share with distinct error messages.
@@ -64,9 +65,44 @@ The interactive menu offers:
 
 1. List mounts — show all SMB mounts configured via the wizard
 2. Create a mount — prompts for server, share, mount point, credentials, SMB version and boot behaviour
-3. Delete a mount — remove one or all SMB mounts
-4. Edit a mount — change credentials, SMB version, boot behaviour or dependent services of an existing mount
-5. Exit
+3. Discover and add (automatic) — scan the network, then mount several shares at once
+4. Delete a mount — remove one or all SMB mounts
+5. Edit a mount — change credentials, SMB version, boot behaviour or dependent services of an existing mount
+6. Exit
+
+### Automatic mode
+
+Instead of typing a server and one share at a time, option 3 works backwards
+from the network:
+
+1. **Scan.** The local `/24` is probed on port 445. The probe is bash's own
+   `/dev/tcp`, 48 addresses at a time, so no `nmap` or other scanner is needed;
+   a full sweep takes a few seconds. Responding addresses get a name from
+   reverse DNS, or from `nmblookup` when it is installed. Networks wider than
+   `/24` are not swept whole — only the range around your own address — and
+   there is always a *Type the address manually* entry for a server the scan
+   cannot see.
+2. **Log in once.** Username, password and domain are asked a single time. The
+   share listing doubles as the credential check, so a wrong password is caught
+   here, with the usual three attempts before the wizard gives up to avoid
+   locking the account.
+3. **Pick the shares.** Everything the login can see is offered in the same
+   checkbox menu used elsewhere — SPACE toggles, ENTER confirms. Printers,
+   `IPC$` and administrative shares ending in `$` are filtered out.
+4. **Answer the common questions once.** A base directory, the SMB version and
+   the whole boot behaviour section (mode, timeouts, server wait, dependent
+   services) are asked once and applied to every selected share.
+5. **Review and go.** The summary lists each `//server/share -> /mount/point`
+   pair before anything is written. Mount points are derived from the share
+   name, lowercased, with anything awkward turned into `-` (`Video HD` becomes
+   `video-hd`). Shares whose mount point already has a unit are marked
+   `ALREADY EXISTS`, and you choose once whether to overwrite them or skip them.
+
+Each mount still gets its own unit, its own credential file and its own
+server-wait service, exactly as if it had been created one at a time — so
+*Delete a mount* removes any one of them cleanly. Automatic mode needs
+`smbclient`; without it the wizard says so and does nothing, since the whole
+share listing is smbclient's job.
 
 ### Boot behaviour
 
@@ -222,6 +258,7 @@ Wizard interativo bilíngue (português / inglês) para criar, listar, editar e 
 
 - Detecta o idioma do sistema via `$LANG` e mostra mensagens em português ou inglês.
 - Detecta sistemas imutáveis (`/` somente-leitura, ex: Bazzite, Silverblue, SteamOS) e sugere `/home/<usuário>/mnt` como base de montagem em vez de `/mnt`.
+- Modo automático: varre a rede local atrás de servidores SMB, lista os compartilhamentos que um login consegue ver e monta vários de uma vez. Veja [Modo automático](#modo-automático).
 - Menus navegáveis por setas (`↑` / `↓` + ENTER) com atalhos numéricos (dígitos 1–9) e ESC / `q` para cancelar. Cai em modo de entrada numerada quando stdin não é TTY.
 - Gera uma unidade `.mount` por montagem com credenciais em arquivo separado em `/etc/samba-cred-*.cred` (modo 0600, dono root). O nome do arquivo de credencial inclui o ponto de montagem, então duas montagens distintas para `//servidor/share` não colidem.
 - Checagem prévia de autenticação com `smbclient` antes de gravar qualquer arquivo. Distingue credenciais erradas, host inacessível e share inexistente.
@@ -269,9 +306,47 @@ O menu interativo oferece:
 
 1. Listar montagens — mostra todas as montagens SMB configuradas pelo wizard
 2. Criar uma montagem — solicita servidor, compartilhamento, ponto de montagem, credenciais, versão SMB e comportamento no boot
-3. Excluir uma montagem — remove uma ou todas as montagens SMB
-4. Editar uma montagem — troca credenciais, versão SMB, comportamento no boot ou serviços dependentes de uma montagem existente
-5. Sair
+3. Descobrir e adicionar (automático) — varre a rede e monta vários compartilhamentos de uma vez
+4. Excluir uma montagem — remove uma ou todas as montagens SMB
+5. Editar uma montagem — troca credenciais, versão SMB, comportamento no boot ou serviços dependentes de uma montagem existente
+6. Sair
+
+### Modo automático
+
+Em vez de digitar um servidor e um compartilhamento por vez, a opção 3 parte da
+rede:
+
+1. **Varredura.** A `/24` local é sondada na porta 445. A sondagem usa o
+   `/dev/tcp` do próprio bash, 48 endereços por vez, então não precisa de `nmap`
+   nem de outro scanner; uma passada completa leva poucos segundos. Os endereços
+   que respondem recebem nome por DNS reverso, ou pelo `nmblookup` quando ele
+   está instalado. Redes maiores que `/24` não são varridas por inteiro — só a
+   faixa em torno do seu próprio endereço — e há sempre a entrada *Digitar o
+   endereço manualmente* para um servidor que a varredura não enxerga.
+2. **Login uma única vez.** Usuário, senha e domínio são pedidos uma só vez. A
+   listagem dos compartilhamentos já serve de teste das credenciais, então senha
+   errada é pega aqui, com as três tentativas de sempre antes de desistir, para
+   não bloquear a conta no servidor.
+3. **Escolha dos compartilhamentos.** Tudo que o login consegue ver é oferecido
+   no mesmo menu de marcação usado no resto do script — ESPAÇO marca, ENTER
+   confirma. Impressoras, `IPC$` e compartilhamentos administrativos terminados
+   em `$` ficam de fora.
+4. **As perguntas comuns, uma vez só.** Diretório base, versão SMB e toda a
+   seção de comportamento no boot (modo, tempos limite, espera pelo servidor,
+   serviços dependentes) são perguntados uma vez e aplicados a todos os
+   compartilhamentos escolhidos.
+5. **Conferir e seguir.** O resumo lista cada par `//servidor/share -> /ponto/de/montagem`
+   antes de qualquer arquivo ser gravado. Os pontos de montagem saem do nome do
+   compartilhamento, em minúsculas, com o que for problemático virando `-`
+   (`Video HD` fica `video-hd`). Compartilhamentos cujo ponto de montagem já tem
+   unidade aparecem marcados com `JÁ EXISTE`, e você decide uma vez se
+   sobrescreve ou pula.
+
+Cada montagem continua ganhando a sua própria unidade, o seu próprio arquivo de
+credencial e o seu próprio serviço de espera, exatamente como se tivesse sido
+criada uma a uma — então *Excluir uma montagem* remove qualquer uma delas sem
+sobras. O modo automático precisa do `smbclient`; sem ele o wizard avisa e não
+faz nada, já que toda a listagem de compartilhamentos é trabalho dele.
 
 ### Comportamento no boot
 
