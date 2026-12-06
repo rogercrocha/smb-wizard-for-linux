@@ -15,6 +15,7 @@ Bilingual (English / Portuguese) interactive wizard to create, list, edit and de
 
 ### Features
 
+- Prints three short recommendations on startup, and warns contextually when you mount by IP. In automatic mode it offers the server's resolvable name instead of its address. See [Addressing the server](#addressing-the-server).
 - Checks its dependencies on startup, says what each one is for, and offers to install whatever is missing with the system's own package manager. See [Dependency check](#dependency-check).
 - Detects the system language from `$LANG` and shows messages in Portuguese or English.
 - Detects immutable systems (read-only `/`, e.g. Bazzite, Silverblue, SteamOS) and suggests `/home/<user>/mnt` instead of `/mnt` as the default mount base.
@@ -82,6 +83,37 @@ After installing it re-checks, so a package that did not actually provide the
 command is reported rather than assumed. Declining is fine: only `mount.cifs`
 and systemd are essential, and without them the wizard still lists, edits and
 deletes existing mounts — it just says so instead of failing later.
+
+### Addressing the server
+
+Startup prints three recommendations — reserve the server's IP or mount by name,
+prefer share names without spaces or accents, and use a waiting boot mode when
+the server boots slower than this machine.
+
+The first one is the one that silently breaks a working setup: a mount pinned to
+a DHCP address keeps working until the lease changes, and then fails at boot
+with nothing obviously wrong. So whenever the server you typed or picked is an
+IPv4 literal, the wizard says so on the spot and suggests reserving it on the
+router.
+
+In automatic mode it can do better than warn. The scan yields addresses, but it
+also tries to name each one, and **how** the name was resolved decides what the
+wizard does with it:
+
+- **Resolved through `getent hosts`** (DNS, mDNS, `/etc/hosts`) — the wizard
+  offers to mount by that name instead of the address. This is safe because
+  `getent` and bash's `/dev/tcp` go through the same resolver, so a name
+  `getent` resolved is a name the boot-time server-wait service can resolve too.
+- **Resolved only by `nmblookup`** (NetBIOS) — the name is shown as a label and
+  the address is kept, with a note saying why. systemd and `/dev/tcp` do not do
+  NetBIOS, so mounting by such a name would leave the wait service polling a
+  name it can never resolve.
+
+The recommendation about share names is about your own convenience later, not a
+limitation: shares with spaces and accents mount fine, and the wizard derives a
+sanitised local path for them (`Video HD` becomes `video-hd`). But the local path
+then differs from the share name, and spaces are awkward in `docker-compose`
+volume lines and need `\040` in `fstab`.
 
 ### Quick install (one-liner)
 
@@ -302,6 +334,7 @@ Wizard interativo bilíngue (português / inglês) para criar, listar, editar e 
 
 ### Características
 
+- Mostra três recomendações curtas ao iniciar e avisa na hora quando você monta por IP. No modo automático, oferece o nome resolvível do servidor em vez do endereço. Veja [Endereçando o servidor](#endereçando-o-servidor).
 - Checa as dependências ao iniciar, diz para que serve cada uma e oferece instalar o que estiver faltando com o gerenciador de pacotes do próprio sistema. Veja [Checagem de dependências](#checagem-de-dependências).
 - Detecta o idioma do sistema via `$LANG` e mostra mensagens em português ou inglês.
 - Detecta sistemas imutáveis (`/` somente-leitura, ex: Bazzite, Silverblue, SteamOS) e sugere `/home/<usuário>/mnt` como base de montagem em vez de `/mnt`.
@@ -369,6 +402,38 @@ Depois de instalar ele reconfere, então um pacote que não forneceu o comando
 esperado é reportado em vez de presumido. Recusar não tem problema: só
 `mount.cifs` e o systemd são essenciais, e sem eles o wizard ainda lista, edita
 e exclui montagens existentes — ele apenas avisa, em vez de falhar mais adiante.
+
+### Endereçando o servidor
+
+Ao iniciar, o wizard mostra três recomendações — reserve o IP do servidor ou
+monte por nome, prefira nomes de compartilhamento sem espaços e sem acentos, e
+use um modo de boot com espera quando o servidor liga mais devagar que esta
+máquina.
+
+A primeira é a que quebra em silêncio uma configuração que funcionava: uma
+montagem fixada num endereço de DHCP segue funcionando até a concessão mudar, e
+então falha no boot sem nada de obviamente errado. Por isso, sempre que o
+servidor digitado ou escolhido é um literal IPv4, o wizard avisa ali mesmo e
+sugere reservá-lo no roteador.
+
+No modo automático ele consegue mais do que avisar. A varredura devolve
+endereços, mas também tenta nomear cada um, e **como** o nome foi resolvido
+decide o que o wizard faz com ele:
+
+- **Resolvido pelo `getent hosts`** (DNS, mDNS, `/etc/hosts`) — o wizard oferece
+  montar por esse nome em vez do endereço. Isso é seguro porque o `getent` e o
+  `/dev/tcp` do bash passam pelo mesmo resolvedor, então um nome que o `getent`
+  resolveu é um nome que o serviço de espera no boot também resolve.
+- **Resolvido só pelo `nmblookup`** (NetBIOS) — o nome aparece como rótulo e o
+  endereço é mantido, com uma nota explicando por quê. O systemd e o `/dev/tcp`
+  não falam NetBIOS, então montar por um nome assim deixaria o serviço de espera
+  sondando um nome que ele nunca resolve.
+
+A recomendação sobre nomes de compartilhamento é pela sua conveniência depois,
+não uma limitação: shares com espaços e acentos montam bem, e o wizard deriva um
+caminho local saneado para eles (`Video HD` fica `video-hd`). Mas aí o caminho
+local fica diferente do nome do share, e espaços atrapalham nas linhas de volume
+do `docker-compose` e exigem `\040` no `fstab`.
 
 ### Instalação rápida (linha única)
 

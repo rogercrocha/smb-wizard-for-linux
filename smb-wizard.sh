@@ -98,6 +98,20 @@ msg_pt() {
     dep_use_ip)      echo "varrer a rede no modo automático" ;;
     dep_use_tput)    echo "menus navegáveis por setas" ;;
     dep_use_nmblookup) echo "mostrar nomes dos servidores na varredura" ;;
+    rec_title)       echo "==> Antes de começar, três recomendações:" ;;
+    rec_dhcp)        echo "    1. Se o servidor pega IP por DHCP, reserve o IP no roteador ou monte por" ;;
+    rec_dhcp2)       echo "       nome. Um IP que muda quebra a montagem em silêncio no próximo boot." ;;
+    rec_names)       echo "    2. Compartilhamentos sem espaços e sem acentos dão menos trabalho depois." ;;
+    rec_names2)      echo "       O wizard lida com eles, mas o caminho local sai diferente do nome do" ;;
+    rec_names3)      echo "       share, e espaços atrapalham em docker-compose e no fstab." ;;
+    rec_boot)        echo "    3. Se o servidor liga mais devagar que esta máquina, escolha o modo de" ;;
+    rec_boot2)       echo "       boot \"esperar\" e aceite a espera pelo servidor." ;;
+    hint_ip1)        echo "    DICA: você está montando por IP. Se ele vier de DHCP, reserve-o no" ;;
+    hint_ip2)        echo "          roteador — senão a montagem quebra quando o endereço mudar." ;;
+    hint_name_q)     echo "Usar o nome em vez do IP? (sobrevive a troca de endereço) [Y/n]: " ;;
+    hint_name_using) echo "    Usando:" ;;
+    hint_netbios1)   echo "    NOTA: este nome veio do NetBIOS, que o systemd não resolve. Mantendo o IP" ;;
+    hint_netbios2)   echo "          para que a espera pelo servidor no boot funcione." ;;
     ask_server)      echo "Servidor SMB (nome do host ou IP): " ;;
     ask_share)       echo "Nome do compartilhamento: " ;;
     ask_mount)       echo "Ponto de montagem local (ex: $MOUNT_BASE/<nome>): " ;;
@@ -305,6 +319,20 @@ msg_en() {
     dep_use_ip)      echo "scanning the network in automatic mode" ;;
     dep_use_tput)    echo "arrow-key navigable menus" ;;
     dep_use_nmblookup) echo "showing server names during the scan" ;;
+    rec_title)       echo "==> Three recommendations before you start:" ;;
+    rec_dhcp)        echo "    1. If the server gets its IP over DHCP, reserve that IP on the router or" ;;
+    rec_dhcp2)       echo "       mount by name. A changing IP breaks the mount silently on the next boot." ;;
+    rec_names)       echo "    2. Share names without spaces or accents save you trouble later." ;;
+    rec_names2)      echo "       The wizard handles them, but the local path ends up different from the" ;;
+    rec_names3)      echo "       share name, and spaces get in the way in docker-compose and fstab." ;;
+    rec_boot)        echo "    3. If the server boots slower than this machine, pick the \"wait\" boot" ;;
+    rec_boot2)       echo "       mode and accept the server wait." ;;
+    hint_ip1)        echo "    TIP: you are mounting by IP. If it comes from DHCP, reserve it on the" ;;
+    hint_ip2)        echo "         router — otherwise the mount breaks when the address changes." ;;
+    hint_name_q)     echo "Use the name instead of the IP? (survives an address change) [Y/n]: " ;;
+    hint_name_using) echo "    Using:" ;;
+    hint_netbios1)   echo "    NOTE: this name came from NetBIOS, which systemd cannot resolve. Keeping" ;;
+    hint_netbios2)   echo "          the IP so that the boot-time server wait works." ;;
     ask_server)      echo "SMB server (hostname or IP): " ;;
     ask_share)       echo "Share name: " ;;
     ask_mount)       echo "Local mount point (e.g. $MOUNT_BASE/<name>): " ;;
@@ -646,6 +674,37 @@ verificar_dependencias() {
   echo "$(msg dep_still_missing) ${still[*]}"
   (( PKG_IMMUTABLE == 1 )) && { msg dep_immutable; echo; }
   return 1
+}
+
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  RECOMENDAÇÕES / RECOMMENDATIONS                             ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+mostrar_recomendacoes() {
+  echo
+  msg rec_title;  echo
+  msg rec_dhcp
+  msg rec_dhcp2
+  msg rec_names
+  msg rec_names2
+  msg rec_names3
+  msg rec_boot
+  msg rec_boot2
+}
+
+# e_ipv4 <string> -> 0 se é um literal IPv4
+e_ipv4() {
+  [[ "$1" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+}
+
+# dica_endereco <servidor>
+# Montar por IP fixo é ótimo; por IP de DHCP é uma bomba de efeito retardado.
+# Mounting by a reserved IP is fine; by a DHCP IP it is a delayed-action bomb.
+dica_endereco() {
+  e_ipv4 "$1" || return 0
+  echo
+  msg hint_ip1
+  msg hint_ip2
 }
 
 # ╔══════════════════════════════════════════════════════════════╗
@@ -1332,10 +1391,10 @@ perguntar_opcoes_boot() {
   [[ "$MOUNT_TIMEOUT" =~ ^[0-9]+$ ]] || MOUNT_TIMEOUT=90
 
   echo
-  msg wait_srv_hint1; echo
-  msg wait_srv_hint2; echo
-  msg wait_srv_hint3; echo
-  msg wait_srv_hint4; echo
+  msg wait_srv_hint1
+  msg wait_srv_hint2
+  msg wait_srv_hint3
+  msg wait_srv_hint4
   echo
   local ans=""
   read -rp "$(msg wait_srv_q)" ans
@@ -1528,6 +1587,8 @@ criar_montagem() {
     echo "$(msg server_required)"
   done
 
+  dica_endereco "$SERVER"
+
   [[ -n "$pasted_share" ]] && echo "$(msg share_detected) $pasted_share"
 
   while true; do
@@ -1704,15 +1765,32 @@ escanear_rede() {
   rm -rf "$tmp"
 }
 
-# nome_do_host <ip> -> nome amigável, ou vazio
+# nome_do_host <ip> -> nome amigável, ou vazio; define HOST_NAME_SRC
+# "dns" significa que o nome passou pelo nsswitch, o mesmo resolvedor que o
+# /dev/tcp usa — então o serviço de espera também vai resolvê-lo. "netbios" vem
+# do nmblookup: serve de rótulo, mas o systemd não resolve, então não dá para
+# usá-lo como endereço de montagem.
+# "dns" means the name went through nsswitch, the very resolver /dev/tcp uses —
+# so the wait service will resolve it too. "netbios" comes from nmblookup: fine
+# as a label, but systemd cannot resolve it, so it cannot be the mount address.
+# Define globais em vez de imprimir: por substituição de comando as atribuições
+# ficariam presas no subshell.
+# Sets globals instead of printing: through command substitution the assignments
+# would be trapped in the subshell.
+HOST_NAME=""
+HOST_NAME_SRC=""
 nome_do_host() {
   local ip="$1" n=""
+  HOST_NAME=""; HOST_NAME_SRC=""
   n="$(timeout 2 getent hosts "$ip" 2>/dev/null | awk '{print $2; exit}')" || true
-  if [[ -z "$n" ]] && command -v nmblookup &>/dev/null; then
+  if [[ -n "$n" ]]; then
+    HOST_NAME_SRC="dns"
+  elif command -v nmblookup &>/dev/null; then
     n="$(timeout 3 nmblookup -A "$ip" 2>/dev/null \
          | awk '$2 == "<00>" && $0 !~ /GROUP/ {print $1; exit}')" || true
+    [[ -n "$n" ]] && HOST_NAME_SRC="netbios"
   fi
-  echo "${n%%.*}"
+  HOST_NAME="${n%%.*}"
 }
 
 # listar_shares <server> <user> <pass> <domain>
@@ -1788,10 +1866,17 @@ criar_montagem_auto() {
     echo "$(msg auto_found) ${#SCAN_HOSTS[@]}"
   fi
 
-  local labels=() h nm
+  local labels=() h
+  local host_names=() host_srcs=()
   for h in ${SCAN_HOSTS[@]+"${SCAN_HOSTS[@]}"}; do
-    nm="$(nome_do_host "$h")"
-    if [[ -n "$nm" ]]; then labels+=("$h  ($nm)"); else labels+=("$h"); fi
+    nome_do_host "$h"
+    host_names+=("$HOST_NAME")
+    host_srcs+=("$HOST_NAME_SRC")
+    if [[ -n "$HOST_NAME" ]]; then
+      labels+=("$h  ($HOST_NAME)")
+    else
+      labels+=("$h")
+    fi
   done
   local n_hosts=${#labels[@]}
   labels+=("$(msg auto_manual_host)")
@@ -1817,7 +1902,24 @@ criar_montagem_auto() {
     done
   else
     SERVER="${SCAN_HOSTS[$((pick - 1))]}"
+    local nome="${host_names[$((pick - 1))]}" fonte="${host_srcs[$((pick - 1))]}"
+    if [[ -n "$nome" && "$fonte" == "dns" ]]; then
+      echo
+      local usar=""
+      read -rp "$(msg hint_name_q)" usar
+      usar="${usar:-y}"
+      if [[ "$usar" == "y" || "$usar" == "Y" ]]; then
+        SERVER="$nome"
+        echo "$(msg hint_name_using) $SERVER"
+      fi
+    elif [[ -n "$nome" && "$fonte" == "netbios" ]]; then
+      echo
+      msg hint_netbios1
+      msg hint_netbios2
+    fi
   fi
+
+  dica_endereco "$SERVER"
 
   # Credenciais, com retentativa: a própria listagem valida o login.
   # Credentials, with retries: the listing itself validates the login.
@@ -2223,10 +2325,10 @@ editar_montagem() {
         [[ "$NEW_TMO" =~ ^[0-9]+$ ]] || NEW_TMO=90
 
         echo
-        msg wait_srv_hint1; echo
-        msg wait_srv_hint2; echo
-        msg wait_srv_hint3; echo
-        msg wait_srv_hint4; echo
+        msg wait_srv_hint1
+        msg wait_srv_hint2
+        msg wait_srv_hint3
+        msg wait_srv_hint4
         echo
         local ANS=""
         read -rp "$(msg wait_srv_q)" ANS
@@ -2336,6 +2438,7 @@ editar_montagem() {
 # The check runs once. If something was missing, pause so it can be read before
 # the menu scrolls it away.
 verificar_dependencias || { echo; read -rp "$(msg press_enter)" _; }
+mostrar_recomendacoes
 
 while true; do
   echo
