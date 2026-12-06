@@ -126,6 +126,19 @@ bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-l
 
 `bash <(curl ...)` (process substitution) is used instead of `curl ... | bash` so the interactive prompts and the arrow-key menu still work — the pipe form would consume stdin and break input. If you prefer to review the source before running it, use the clone-based installation below.
 
+#### Beta
+
+`v1.2.0-beta.1` adds the boot behaviour modes, the server-wait unit, automatic
+network discovery, the startup dependency check and Docker detection:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.2.0-beta.1/smb-wizard.sh)
+```
+
+It writes real units under `/etc/systemd/system`, so try it against a test
+share first; *Delete a mount* removes everything it created. Automatic mode
+needs `smbclient`, which the startup check offers to install.
+
 ### Installation
 
 ```bash
@@ -490,6 +503,21 @@ bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-l
 ```
 
 Usamos `bash <(curl ...)` (process substitution) em vez de `curl ... | bash` para que os prompts interativos e o menu de setas continuem funcionando — a forma com pipe ocuparia o stdin e quebraria a entrada do usuário. Se preferir revisar o código antes de rodar, use a instalação por clone abaixo.
+
+#### Beta
+
+A `v1.2.0-beta.1` acrescenta os modos de comportamento no boot, a unidade de
+espera pelo servidor, a descoberta automática na rede, a checagem de
+dependências no início e a detecção do Docker:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.2.0-beta.1/smb-wizard.sh)
+```
+
+Ela grava unidades de verdade em `/etc/systemd/system`, então teste primeiro
+contra um compartilhamento de teste; a opção *Excluir uma montagem* remove tudo
+que foi criado. O modo automático precisa do `smbclient`, que a checagem inicial
+oferece instalar.
 
 ### Instalação
 
