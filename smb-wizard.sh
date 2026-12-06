@@ -75,6 +75,29 @@ msg_pt() {
     reloading)       echo "==> Recarregando systemd..." ;;
     done)            echo "Pronto." ;;
     no_cifs)         echo "ERRO: cifs-utils não encontrado. Instale antes de continuar." ;;
+    dep_checking)    echo "==> Verificando dependências..." ;;
+    dep_ok)          echo "ok" ;;
+    dep_missing)     echo "FALTA" ;;
+    dep_opt)         echo "falta (opcional)" ;;
+    dep_all_ok)      echo "    Tudo presente." ;;
+    dep_warn)        echo "AVISO: faltam dependências:" ;;
+    dep_no_pkgmgr)   echo "Não reconheci o gerenciador de pacotes. Instale manualmente:" ;;
+    dep_will_run)    echo "Comando que será executado:" ;;
+    dep_install_q)   echo "Instalar agora? [Y/n]: " ;;
+    dep_refreshing)  echo "==> Atualizando a lista de pacotes..." ;;
+    dep_installing)  echo "==> Instalando..." ;;
+    dep_install_ok)  echo "    Instalação concluída." ;;
+    dep_install_failed) echo "ERRO: a instalação falhou. Instale manualmente:" ;;
+    dep_still_missing) echo "AVISO: ainda faltam:" ;;
+    dep_no_sudo)     echo "ERRO: você não é root e o sudo não está instalado — nada aqui vai funcionar." ;;
+    dep_immutable)   echo "AVISO: sistema imutável — a instalação só passa a valer depois de reiniciar." ;;
+    dep_degraded)    echo "AVISO: sem as essenciais, só dá para listar, editar e excluir montagens já existentes." ;;
+    dep_use_mountcifs) echo "montar compartilhamentos SMB (essencial)" ;;
+    dep_use_systemd) echo "gerar e controlar as unidades (essencial)" ;;
+    dep_use_smbclient) echo "testar o acesso e listar compartilhamentos (modo automático)" ;;
+    dep_use_ip)      echo "varrer a rede no modo automático" ;;
+    dep_use_tput)    echo "menus navegáveis por setas" ;;
+    dep_use_nmblookup) echo "mostrar nomes dos servidores na varredura" ;;
     ask_server)      echo "Servidor SMB (nome do host ou IP): " ;;
     ask_share)       echo "Nome do compartilhamento: " ;;
     ask_mount)       echo "Ponto de montagem local (ex: $MOUNT_BASE/<nome>): " ;;
@@ -259,6 +282,29 @@ msg_en() {
     reloading)       echo "==> Reloading systemd..." ;;
     done)            echo "Done." ;;
     no_cifs)         echo "ERROR: cifs-utils not found. Please install it before continuing." ;;
+    dep_checking)    echo "==> Checking dependencies..." ;;
+    dep_ok)          echo "ok" ;;
+    dep_missing)     echo "MISSING" ;;
+    dep_opt)         echo "missing (optional)" ;;
+    dep_all_ok)      echo "    All present." ;;
+    dep_warn)        echo "WARNING: dependencies are missing:" ;;
+    dep_no_pkgmgr)   echo "Could not recognise the package manager. Please install manually:" ;;
+    dep_will_run)    echo "Command that will be run:" ;;
+    dep_install_q)   echo "Install them now? [Y/n]: " ;;
+    dep_refreshing)  echo "==> Refreshing the package list..." ;;
+    dep_installing)  echo "==> Installing..." ;;
+    dep_install_ok)  echo "    Installation finished." ;;
+    dep_install_failed) echo "ERROR: installation failed. Please install manually:" ;;
+    dep_still_missing) echo "WARNING: still missing:" ;;
+    dep_no_sudo)     echo "ERROR: you are not root and sudo is not installed — nothing here will work." ;;
+    dep_immutable)   echo "WARNING: immutable system — the installation only takes effect after a reboot." ;;
+    dep_degraded)    echo "WARNING: without the essential ones, you can only list, edit and delete existing mounts." ;;
+    dep_use_mountcifs) echo "mounting SMB shares (essential)" ;;
+    dep_use_systemd) echo "generating and controlling the units (essential)" ;;
+    dep_use_smbclient) echo "testing access and listing shares (automatic mode)" ;;
+    dep_use_ip)      echo "scanning the network in automatic mode" ;;
+    dep_use_tput)    echo "arrow-key navigable menus" ;;
+    dep_use_nmblookup) echo "showing server names during the scan" ;;
     ask_server)      echo "SMB server (hostname or IP): " ;;
     ask_share)       echo "Share name: " ;;
     ask_mount)       echo "Local mount point (e.g. $MOUNT_BASE/<name>): " ;;
@@ -398,6 +444,208 @@ msg() {
   else
     msg_en "$1"
   fi
+}
+
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  DEPENDÊNCIAS / DEPENDENCIES                                 ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+PKG_FAMILY=""
+PKG_INSTALL=""
+PKG_REFRESH=""
+PKG_IMMUTABLE=0
+DEP_MISSING_REQ=()
+DEP_MISSING_OPT=()
+
+detectar_gerenciador() {
+  PKG_FAMILY=""; PKG_INSTALL=""; PKG_REFRESH=""; PKG_IMMUTABLE=0
+
+  # Sistemas imutáveis primeiro: neles o apt/dnf comum não é o caminho.
+  # Immutable systems first: on those the plain apt/dnf is not the way.
+  if command -v rpm-ostree &>/dev/null; then
+    PKG_FAMILY="fedora"; PKG_INSTALL="rpm-ostree install"; PKG_IMMUTABLE=1
+    return 0
+  fi
+
+  if command -v apt-get &>/dev/null; then
+    PKG_FAMILY="debian"; PKG_INSTALL="apt-get install -y"; PKG_REFRESH="apt-get update"
+  elif command -v dnf &>/dev/null; then
+    PKG_FAMILY="fedora"; PKG_INSTALL="dnf install -y"
+  elif command -v yum &>/dev/null; then
+    PKG_FAMILY="fedora"; PKG_INSTALL="yum install -y"
+  elif command -v pacman &>/dev/null; then
+    PKG_FAMILY="arch"; PKG_INSTALL="pacman -S --needed --noconfirm"
+  elif command -v zypper &>/dev/null; then
+    PKG_FAMILY="suse"; PKG_INSTALL="zypper install -y"
+  elif command -v apk &>/dev/null; then
+    PKG_FAMILY="alpine"; PKG_INSTALL="apk add"
+  fi
+}
+
+# pacote_de <comando> -> nome do pacote na família detectada, ou vazio
+pacote_de() {
+  case "$1" in
+    mount.cifs) echo "cifs-utils" ;;
+    smbclient)
+      case "$PKG_FAMILY" in
+        fedora|suse|alpine) echo "samba-client" ;;
+        *)                  echo "smbclient" ;;
+      esac ;;
+    nmblookup)
+      case "$PKG_FAMILY" in
+        debian)        echo "samba-common-bin" ;;
+        fedora|alpine) echo "samba-common-tools" ;;
+        suse)          echo "samba-client" ;;
+        *)             echo "smbclient" ;;
+      esac ;;
+    tput)
+      case "$PKG_FAMILY" in
+        debian) echo "ncurses-bin" ;;
+        suse)   echo "ncurses-utils" ;;
+        *)      echo "ncurses" ;;
+      esac ;;
+    ip)
+      case "$PKG_FAMILY" in
+        fedora) echo "iproute" ;;
+        *)      echo "iproute2" ;;
+      esac ;;
+    systemctl|systemd-escape) echo "systemd" ;;
+    *) echo "" ;;
+  esac
+}
+
+# verificar_dependencias -> 0 se nada falta (ou tudo foi instalado), 1 caso contrário
+# Roda uma vez, antes do menu: é melhor avisar de uma vez do que descobrir no
+# meio de uma criação, com arquivos já gravados.
+# Runs once, before the menu: better to report everything up front than to find
+# out mid-creation, with files already written.
+verificar_dependencias() {
+  local linha cmd req desc pkg q mark
+  DEP_MISSING_REQ=(); DEP_MISSING_OPT=()
+  detectar_gerenciador
+
+  echo
+  msg dep_checking; echo
+
+  for linha in \
+    "mount.cifs:1:dep_use_mountcifs" \
+    "systemctl:1:dep_use_systemd" \
+    "systemd-escape:1:dep_use_systemd" \
+    "smbclient:0:dep_use_smbclient" \
+    "ip:0:dep_use_ip" \
+    "tput:0:dep_use_tput" \
+    "nmblookup:0:dep_use_nmblookup"
+  do
+    cmd="${linha%%:*}"
+    req="${linha#*:}"; req="${req%%:*}"
+    desc="${linha##*:}"
+    if command -v "$cmd" &>/dev/null; then
+      mark="$(msg dep_ok)"
+    elif (( req == 1 )); then
+      mark="$(msg dep_missing)"
+      DEP_MISSING_REQ+=("$cmd")
+    else
+      mark="$(msg dep_opt)"
+      DEP_MISSING_OPT+=("$cmd")
+    fi
+    printf '    %-18s %-16s %s\n' "$mark" "$cmd" "$(msg "$desc")"
+  done
+
+  if [[ "$(id -u)" != "0" ]] && ! command -v sudo &>/dev/null; then
+    echo
+    msg dep_no_sudo; echo
+  fi
+
+  local faltam=(
+    ${DEP_MISSING_REQ[@]+"${DEP_MISSING_REQ[@]}"}
+    ${DEP_MISSING_OPT[@]+"${DEP_MISSING_OPT[@]}"}
+  )
+  if (( ${#faltam[@]} == 0 )); then
+    msg dep_all_ok; echo
+    return 0
+  fi
+
+  echo
+  echo "$(msg dep_warn) ${faltam[*]}"
+
+  # Comandos distintos podem vir do mesmo pacote; não repetir.
+  # Different commands can come from one package; do not repeat it.
+  local pkgs=()
+  for cmd in "${faltam[@]}"; do
+    pkg="$(pacote_de "$cmd")"
+    [[ -n "$pkg" ]] || continue
+    for q in ${pkgs[@]+"${pkgs[@]}"}; do
+      [[ "$q" == "$pkg" ]] && continue 2
+    done
+    pkgs+=("$pkg")
+  done
+
+  if [[ -z "$PKG_INSTALL" ]] || (( ${#pkgs[@]} == 0 )); then
+    # Sem família conhecida, pacote_de chutaria nomes Debian; listar os comandos,
+    # que é o que se sabe de verdade.
+    # With no known family, pacote_de would guess Debian names; list the commands
+    # instead, which is what is actually known.
+    echo
+    msg dep_no_pkgmgr; echo
+    echo "    ${faltam[*]}"
+    (( ${#DEP_MISSING_REQ[@]} > 0 )) && { echo; msg dep_degraded; echo; }
+    return 1
+  fi
+
+  local cmdline=() words=()
+  [[ "$(id -u)" != "0" ]] && cmdline+=(sudo)
+  read -r -a words <<< "$PKG_INSTALL"
+  cmdline+=("${words[@]}" "${pkgs[@]}")
+
+  echo
+  (( PKG_IMMUTABLE == 1 )) && { msg dep_immutable; echo; }
+  msg dep_will_run; echo
+  echo "    ${cmdline[*]}"
+  echo
+  local ans=""
+  read -rp "$(msg dep_install_q)" ans
+  ans="${ans:-y}"
+  if [[ "$ans" != "y" && "$ans" != "Y" ]]; then
+    (( ${#DEP_MISSING_REQ[@]} > 0 )) && { echo; msg dep_degraded; echo; }
+    return 1
+  fi
+
+  # Cache velho de apt faz o install falhar com 404; atualizar antes.
+  # A stale apt cache makes install fail with 404; refresh first.
+  if [[ -n "$PKG_REFRESH" ]]; then
+    local refresh=() rwords=()
+    [[ "$(id -u)" != "0" ]] && refresh+=(sudo)
+    read -r -a rwords <<< "$PKG_REFRESH"
+    refresh+=("${rwords[@]}")
+    echo
+    msg dep_refreshing; echo
+    "${refresh[@]}" || true
+  fi
+
+  echo
+  msg dep_installing; echo
+  if ! "${cmdline[@]}"; then
+    echo
+    msg dep_install_failed; echo
+    echo "    ${cmdline[*]}"
+    (( ${#DEP_MISSING_REQ[@]} > 0 )) && { echo; msg dep_degraded; echo; }
+    return 1
+  fi
+
+  local still=()
+  for cmd in "${faltam[@]}"; do
+    command -v "$cmd" &>/dev/null || still+=("$cmd")
+  done
+  if (( ${#still[@]} == 0 )); then
+    echo
+    msg dep_install_ok; echo
+    return 0
+  fi
+
+  echo
+  echo "$(msg dep_still_missing) ${still[*]}"
+  (( PKG_IMMUTABLE == 1 )) && { msg dep_immutable; echo; }
+  return 1
 }
 
 # ╔══════════════════════════════════════════════════════════════╗
@@ -1257,7 +1505,7 @@ provisionar_montagem() {
 criar_montagem() {
   if ! command -v mount.cifs &>/dev/null; then
     msg no_cifs; echo
-    exit 1
+    return
   fi
 
   echo
@@ -1515,7 +1763,7 @@ nome_pasta() {
 criar_montagem_auto() {
   if ! command -v mount.cifs &>/dev/null; then
     msg no_cifs; echo
-    exit 1
+    return
   fi
   # A listagem de shares é toda feita pelo smbclient; sem ele não há modo automático.
   # Share enumeration is entirely smbclient's job; without it there is no auto mode.
@@ -2082,6 +2330,12 @@ editar_montagem() {
 # ╔══════════════════════════════════════════════════════════════╗
 # ║  MENU PRINCIPAL                                              ║
 # ╚══════════════════════════════════════════════════════════════╝
+
+# A checagem roda uma vez só. Se algo faltava, pausa para a pessoa ler antes de
+# o menu rolar a tela.
+# The check runs once. If something was missing, pause so it can be read before
+# the menu scrolls it away.
+verificar_dependencias || { echo; read -rp "$(msg press_enter)" _; }
 
 while true; do
   echo

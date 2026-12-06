@@ -15,6 +15,7 @@ Bilingual (English / Portuguese) interactive wizard to create, list, edit and de
 
 ### Features
 
+- Checks its dependencies on startup, says what each one is for, and offers to install whatever is missing with the system's own package manager. See [Dependency check](#dependency-check).
 - Detects the system language from `$LANG` and shows messages in Portuguese or English.
 - Detects immutable systems (read-only `/`, e.g. Bazzite, Silverblue, SteamOS) and suggests `/home/<user>/mnt` instead of `/mnt` as the default mount base.
 - Automatic mode: scans the local network for SMB servers, lists the shares a given login can see, and mounts several of them in one pass. See [Automatic mode](#automatic-mode).
@@ -36,6 +37,51 @@ Bilingual (English / Portuguese) interactive wizard to create, list, edit and de
 - `smbclient` (package `smbclient` on Debian / Raspberry Pi OS, `samba-client` on Fedora / RHEL) for the pre-flight check; the wizard works without it but skips the check, which is what catches a wrong server, share or password before anything is written
 - `ncurses` (`tput`) for arrow-key menus
 - `sudo` rights — the wizard calls `sudo` internally for privileged operations
+
+You do not have to install these by hand — see below.
+
+### Dependency check
+
+On startup, before the menu, the wizard checks everything it needs and prints a
+line per item saying what it is for:
+
+```
+==> Checking dependencies...
+
+    ok                 mount.cifs       mounting SMB shares (essential)
+    ok                 systemctl        generating and controlling the units (essential)
+    ok                 systemd-escape   generating and controlling the units (essential)
+    missing (optional) smbclient        testing access and listing shares (automatic mode)
+    ok                 ip               scanning the network in automatic mode
+    ok                 tput             arrow-key navigable menus
+    missing (optional) nmblookup        showing server names during the scan
+
+WARNING: dependencies are missing: smbclient nmblookup
+
+Command that will be run:
+
+    sudo apt-get install -y smbclient samba-common-bin
+
+Install them now? [Y/n]
+```
+
+The package manager is detected (`apt-get`, `dnf`, `yum`, `pacman`, `zypper`,
+`apk`, `rpm-ostree`) and package names are mapped per distribution family, so
+`smbclient` resolves to `smbclient` on Debian and `samba-client` on Fedora or
+SUSE. Commands that ship in the same package are collapsed into one entry. The
+exact command is printed before it runs, and nothing is installed without a yes.
+On apt systems the package list is refreshed first, since a stale cache is the
+usual cause of a 404 on install.
+
+On an immutable system (`rpm-ostree`), the wizard says up front that the change
+only takes effect after a reboot rather than pretending the install was live.
+If the package manager is not recognised, it lists the missing commands and
+leaves the installation to you.
+
+After installing it re-checks, so a package that did not actually provide the
+command is reported rather than assumed. Declining is fine: only `mount.cifs`
+and systemd are essential, and without them the wizard still lists, edits and
+deletes existing mounts — it just says so instead of failing later.
 
 ### Quick install (one-liner)
 
@@ -256,6 +302,7 @@ Wizard interativo bilíngue (português / inglês) para criar, listar, editar e 
 
 ### Características
 
+- Checa as dependências ao iniciar, diz para que serve cada uma e oferece instalar o que estiver faltando com o gerenciador de pacotes do próprio sistema. Veja [Checagem de dependências](#checagem-de-dependências).
 - Detecta o idioma do sistema via `$LANG` e mostra mensagens em português ou inglês.
 - Detecta sistemas imutáveis (`/` somente-leitura, ex: Bazzite, Silverblue, SteamOS) e sugere `/home/<usuário>/mnt` como base de montagem em vez de `/mnt`.
 - Modo automático: varre a rede local atrás de servidores SMB, lista os compartilhamentos que um login consegue ver e monta vários de uma vez. Veja [Modo automático](#modo-automático).
@@ -277,6 +324,51 @@ Wizard interativo bilíngue (português / inglês) para criar, listar, editar e 
 - `smbclient` (pacote `smbclient` no Debian / Raspberry Pi OS, `samba-client` no Fedora / RHEL) para a checagem prévia; o script funciona sem ele mas pula a checagem, que é justamente o que pega servidor, compartilhamento ou senha errados antes de gravar qualquer coisa
 - `ncurses` (`tput`) para os menus de seta
 - Permissão de `sudo` — o script chama `sudo` internamente para operações privilegiadas
+
+Não é preciso instalar isso na mão — veja abaixo.
+
+### Checagem de dependências
+
+Ao iniciar, antes do menu, o wizard confere tudo de que precisa e imprime uma
+linha por item dizendo para que serve:
+
+```
+==> Verificando dependências...
+
+    ok                 mount.cifs       montar compartilhamentos SMB (essencial)
+    ok                 systemctl        gerar e controlar as unidades (essencial)
+    ok                 systemd-escape   gerar e controlar as unidades (essencial)
+    falta (opcional)   smbclient        testar o acesso e listar compartilhamentos (modo automático)
+    ok                 ip               varrer a rede no modo automático
+    ok                 tput             menus navegáveis por setas
+    falta (opcional)   nmblookup        mostrar nomes dos servidores na varredura
+
+AVISO: faltam dependências: smbclient nmblookup
+
+Comando que será executado:
+
+    sudo apt-get install -y smbclient samba-common-bin
+
+Instalar agora? [Y/n]
+```
+
+O gerenciador de pacotes é detectado (`apt-get`, `dnf`, `yum`, `pacman`,
+`zypper`, `apk`, `rpm-ostree`) e os nomes dos pacotes são mapeados por família
+de distribuição, então `smbclient` resolve para `smbclient` no Debian e para
+`samba-client` no Fedora ou no SUSE. Comandos que vêm do mesmo pacote são
+reunidos numa entrada só. O comando exato é mostrado antes de rodar, e nada é
+instalado sem um sim. Em sistemas apt a lista de pacotes é atualizada primeiro,
+já que cache velho é a causa habitual de 404 na instalação.
+
+Num sistema imutável (`rpm-ostree`), o wizard avisa de antemão que a mudança só
+passa a valer depois de reiniciar, em vez de fingir que a instalação valeu na
+hora. Se o gerenciador não for reconhecido, ele lista os comandos que faltam e
+deixa a instalação para você.
+
+Depois de instalar ele reconfere, então um pacote que não forneceu o comando
+esperado é reportado em vez de presumido. Recusar não tem problema: só
+`mount.cifs` e o systemd são essenciais, e sem eles o wizard ainda lista, edita
+e exclui montagens existentes — ele apenas avisa, em vez de falhar mais adiante.
 
 ### Instalação rápida (linha única)
 
