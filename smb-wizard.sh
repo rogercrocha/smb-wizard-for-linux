@@ -267,6 +267,24 @@ msg_pt() {
     migrate_none)    echo "Nenhuma montagem SMB encontrada." ;;
     migrate_done)    echo "Pronto. As montagens ativas continuam montadas; o novo modo vale a partir de agora e no próximo boot." ;;
     need_root)       echo "ERRO: rode com sudo." ;;
+    owner_q)         echo "Quem pode usar os arquivos desta montagem nesta máquina?" ;;
+    owner_opt_me)    echo "Só o usuário" ;;
+    owner_opt_me2)   echo "(e o root; recomendado)" ;;
+    owner_opt_other) echo "Outro usuário" ;;
+    owner_opt_all)   echo "Todos os usuários e serviços desta máquina (sem checagem de permissão)" ;;
+    ask_owner_user)  echo "Nome do usuário: " ;;
+    owner_unknown)   echo "Usuário não encontrado:" ;;
+    sum_owner)       echo "    Acesso:      " ;;
+    perm_all)        echo "todos os usuários (noperm)" ;;
+    perm_user)       echo "só" ;;
+    edit_opt_perm)   echo "Permissões (quem pode usar)" ;;
+    current_perm)    echo "Acesso atual:" ;;
+    owner_set)       echo "    Permissões:" ;;
+    remount_title)   echo "==> Remontando:" ;;
+    remount_stop)    echo "    Parando para remontar:" ;;
+    remount_ok)      echo "    Montado:" ;;
+    remount_fail)    echo "    ERRO ao montar (o guardião tentará de novo):" ;;
+    remount_start)   echo "    Religando:" ;;
   esac
 }
 
@@ -514,6 +532,24 @@ msg_en() {
     migrate_none)    echo "No SMB mounts found." ;;
     migrate_done)    echo "Done. Active mounts stay mounted; the new mode applies from now on and at next boot." ;;
     need_root)       echo "ERROR: run with sudo." ;;
+    owner_q)         echo "Who may use this mount's files on this machine?" ;;
+    owner_opt_me)    echo "Only user" ;;
+    owner_opt_me2)   echo "(and root; recommended)" ;;
+    owner_opt_other) echo "Another user" ;;
+    owner_opt_all)   echo "Every user and service on this machine (no permission checks)" ;;
+    ask_owner_user)  echo "User name: " ;;
+    owner_unknown)   echo "User not found:" ;;
+    sum_owner)       echo "    Access:      " ;;
+    perm_all)        echo "every user (noperm)" ;;
+    perm_user)       echo "only" ;;
+    edit_opt_perm)   echo "Permissions (who may use it)" ;;
+    current_perm)    echo "Current access:" ;;
+    owner_set)       echo "    Permissions:" ;;
+    remount_title)   echo "==> Remounting:" ;;
+    remount_stop)    echo "    Stopping to remount:" ;;
+    remount_ok)      echo "    Mounted:" ;;
+    remount_fail)    echo "    ERROR mounting (the guard will retry):" ;;
+    remount_start)   echo "    Starting again:" ;;
   esac
 }
 
@@ -1489,6 +1525,155 @@ remover_guardiao_se_ocioso() {
   sudo systemctl daemon-reload
 }
 
+# ── Permissões / permissions ─────────────────────────────────────────────────
+#
+# Com noperm o cliente não confere permissão nenhuma: file_mode/dir_mode viram
+# só aparência e qualquer processo da máquina lê e grava no share com a conta
+# SMB da montagem. O padrão agora é dar a montagem a um usuário (uid/gid, 0660
+# e 0770) e deixar o kernel conferir; o root continua passando.
+# With noperm the client checks nothing: file_mode/dir_mode are cosmetic and
+# every process on the machine reads and writes the share with the mount's SMB
+# account. The default now gives the mount to one user (uid/gid, 0660 and 0770)
+# and lets the kernel check; root still gets through.
+
+# dono_padrao -> quem rodou o sudo (ou o usuário atual, se não for root)
+dono_padrao() {
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    echo "$SUDO_USER"
+  elif [[ "$(id -u)" != "0" ]]; then
+    id -un
+  fi
+}
+
+# opcoes_permissao <usuario|""> -> trecho de Options=
+opcoes_permissao() {
+  local u="$1"
+  if [[ -z "$u" ]]; then
+    echo "file_mode=0666,dir_mode=0777,noperm"
+  else
+    echo "uid=$(id -u "$u"),gid=$(id -g "$u"),forceuid,forcegid,file_mode=0660,dir_mode=0770"
+  fi
+}
+
+# trocar_permissao <options> <usuario|""> -> options com as permissões trocadas
+trocar_permissao() {
+  local opts="$1" u="$2" o out=""
+  local -a partes
+  IFS=',' read -r -a partes <<< "$opts"
+  for o in "${partes[@]}"; do
+    case "$o" in
+      uid=*|gid=*|forceuid|forcegid|noforceuid|noforcegid|file_mode=*|dir_mode=*|noperm|perm|"") ;;
+      *) out="${out:+$out,}$o" ;;
+    esac
+  done
+  echo "$out,$(opcoes_permissao "$u")"
+}
+
+# descrever_permissao <options> -> texto curto
+descrever_permissao() {
+  local opts="$1" uid
+  if [[ ",$opts," == *,noperm,* ]]; then
+    msg perm_all
+    return
+  fi
+  uid="$(grep -oE '(^|,)uid=[0-9]+' <<< "$opts" | grep -oE '[0-9]+' || true)"
+  if [[ -n "$uid" ]]; then
+    echo "$(msg perm_user) $(id -nu "$uid" 2>/dev/null || echo "uid $uid") (0660/0770)"
+  else
+    echo "root (0660/0770)"
+  fi
+}
+
+# perguntar_dono -> MOUNT_OWNER ("" = todos)
+perguntar_dono() {
+  local padrao u=""
+  padrao="$(dono_padrao)"
+  echo
+  msg owner_q; echo
+  local labels=()
+  [[ -n "$padrao" ]] && labels+=("$(msg owner_opt_me) $padrao $(msg owner_opt_me2)")
+  labels+=("$(msg owner_opt_other)" "$(msg owner_opt_all)")
+  menu_select "${labels[@]}"
+  local idx="$SELECTED_INDEX"
+  [[ -z "$padrao" ]] && (( idx > 0 )) && idx=$((idx + 1))
+  case "$idx" in
+    1) MOUNT_OWNER="$padrao" ;;
+    2)
+      while true; do
+        read -rp "$(msg ask_owner_user)" u
+        id -u "$u" &>/dev/null && break
+        echo "$(msg owner_unknown) $u"
+      done
+      MOUNT_OWNER="$u"
+      ;;
+    3) MOUNT_OWNER="" ;;
+    *) MOUNT_OWNER="$padrao" ;;
+  esac
+}
+
+# remontar_montagens <unit_file...>
+# Desmonta e monta de novo sem derrubar nada por engano: para antes os serviços
+# dependentes (RequiresMountsFor), usa umount -l (não trava com share morto nem
+# com arquivo aberto) e no fim religa os serviços e roda os ganchos.
+# Unmounts and mounts again: stops dependent services first, uses umount -l
+# (never hangs on a dead share or an open file), then starts the services
+# again and runs the after-mount hooks.
+remontar_montagens() {
+  local f unit where dep d i
+  local servicos=() parados=() voltaram=()
+  for f in "$@"; do
+    unit="$(basename "$f")"
+    for dep in $(listar_dependencias "${unit%.mount}"); do
+      for d in ${servicos[@]+"${servicos[@]}"}; do [[ "$d" == "$dep" ]] && continue 2; done
+      servicos+=("$dep")
+    done
+  done
+
+  msg remount_title; echo
+  for dep in ${servicos[@]+"${servicos[@]}"}; do
+    if systemctl is-active -q "$dep"; then
+      echo "$(msg remount_stop) $dep"
+      # O socket do Docker religaria o serviço no meio da remontagem.
+      # Docker's socket would start the service again mid-remount.
+      [[ "$dep" == "docker.service" ]] && sudo systemctl stop docker.socket 2>/dev/null
+      sudo systemctl stop "$dep" || true
+      parados+=("$dep")
+    fi
+  done
+
+  for f in "$@"; do
+    unit="$(basename "$f")"
+    where="$(grep -m1 '^Where=' "$f" | cut -d= -f2-)"
+    if findmnt -rn --mountpoint "$where" &>/dev/null; then
+      sudo umount -l "$where" || true
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        findmnt -rn --mountpoint "$where" &>/dev/null || break
+        sleep 0.5
+      done
+    fi
+    sudo systemctl reset-failed "$unit" 2>/dev/null || true
+    if sudo systemctl start "$unit"; then
+      echo "$(msg remount_ok) $where"
+      voltaram+=("$where")
+    else
+      echo "$(msg remount_fail) $where"
+    fi
+  done
+
+  for dep in ${parados[@]+"${parados[@]}"}; do
+    echo "$(msg remount_start) $dep"
+    sudo systemctl reset-failed "$dep" 2>/dev/null || true
+    sudo systemctl start "$dep" || true
+  done
+
+  if (( ${#voltaram[@]} > 0 )) && [[ -d "$GUARD_HOOKS" ]]; then
+    for d in "$GUARD_HOOKS"/*; do
+      [[ -f "$d" && -x "$d" ]] || continue
+      sudo timeout 300 "$d" "${voltaram[@]}" || true
+    done
+  fi
+}
+
 # liberar_pasta <mountpoint>: tira o +i posto pelo guardião (para rmdir/mv).
 liberar_pasta() {
   command -v chattr &>/dev/null || return 0
@@ -1957,7 +2142,7 @@ provisionar_montagem() {
     "SMB Mount $mountpoint ($share)" \
     "//$server/$share" \
     "$mountpoint" \
-    "credentials=$cred_file,vers=$smbver,iocharset=utf8,file_mode=0666,dir_mode=0777,noperm,_netdev" \
+    "credentials=$cred_file,vers=$smbver,iocharset=utf8,$(opcoes_permissao "${MOUNT_OWNER-$(dono_padrao)}"),_netdev" \
     "$boot_mode" \
     "$mount_timeout" \
     "$wait_unit"
@@ -2080,6 +2265,7 @@ criar_montagem() {
   SMB_VERSION="${SMB_VERSION:-3.0}"
 
   perguntar_opcoes_boot
+  perguntar_dono
 
   local unit_file cred_file safe_server safe_share unit_name
   unit_name="$(systemd-escape --path "$MOUNTPOINT")"
@@ -2104,6 +2290,7 @@ criar_montagem() {
   echo "$(msg sum_unit)$unit_file"
   echo "$(msg sum_cred)$cred_file"
   echo "$(msg sum_smbver)$SMB_VERSION"
+  echo "$(msg sum_owner)$(descrever_permissao "$(opcoes_permissao "$MOUNT_OWNER")")"
   echo "$(msg sum_domain)${DOMAIN:-$(msg sum_nodomain)}"
   echo "$(msg sum_boot)$(resumo_boot)"
   echo
@@ -2458,6 +2645,7 @@ criar_montagem_auto() {
   SMB_VERSION="${SMB_VERSION:-3.0}"
 
   perguntar_opcoes_boot auto
+  perguntar_dono
 
   echo
   echo "$(msg auto_summary) ${#chosen[@]}"
@@ -2473,6 +2661,7 @@ criar_montagem_auto() {
     fi
   done
   echo "$(msg sum_smbver)$SMB_VERSION"
+  echo "$(msg sum_owner)$(descrever_permissao "$(opcoes_permissao "$MOUNT_OWNER")")"
   echo "$(msg sum_domain)${DOMAIN:-$(msg sum_nodomain)}"
   echo "$(msg sum_boot)$(resumo_boot)"
 
@@ -2716,10 +2905,11 @@ editar_montagem() {
     "$(msg edit_opt_smbver)" \
     "$(msg edit_opt_boot)" \
     "$(msg edit_opt_deps)" \
+    "$(msg edit_opt_perm)" \
     "$(msg cancel)"
 
   local FIELD="$SELECTED_INDEX"
-  if (( FIELD == 0 || FIELD == 5 )); then
+  if (( FIELD == 0 || FIELD == 6 )); then
     msg cancelled; echo
     return
   fi
@@ -2861,6 +3051,16 @@ editar_montagem() {
       fi
       REMOUNT=0
       ;;
+    5)
+      local CUR_OPTS NEW_OPTS
+      CUR_OPTS="$(grep -m1 '^Options=' "$TARGET_UNIT" | cut -d= -f2-)"
+      echo
+      echo "$(msg current_perm) $(descrever_permissao "$CUR_OPTS")"
+      perguntar_dono
+      NEW_OPTS="$(trocar_permissao "$CUR_OPTS" "$MOUNT_OWNER")"
+      echo "$(msg generating) $TARGET_UNIT"
+      sudo sed -i "s|^Options=.*|Options=${NEW_OPTS}|" "$TARGET_UNIT"
+      ;;
     *)
       msg invalid_opt; echo
       return
@@ -2889,9 +3089,12 @@ editar_montagem() {
     fi
   fi
 
-  if (( REMOUNT == 1 )) && mountpoint -q "$TARGET_WHERE" 2>/dev/null; then
-    echo "$(msg remounting) $UNIT_NAME"
-    sudo systemctl restart "$UNIT_NAME" || true
+  # remontar_montagens para e religa os dependentes; um restart direto da
+  # montagem pararia o Docker (Requires=) e o deixaria parado.
+  # remontar_montagens stops and restarts dependents; restarting the mount
+  # directly would stop Docker (Requires=) and leave it down.
+  if (( REMOUNT == 1 )) && findmnt -rn --mountpoint "$TARGET_WHERE" &>/dev/null; then
+    remontar_montagens "$TARGET_UNIT"
   fi
 
   msg unit_status; echo
@@ -2958,22 +3161,55 @@ converter_todas_guardiao() {
   msg migrate_done; echo
 }
 
-case "${1:-}" in
-  --guard-all)
-    converter_todas_guardiao
-    exit $?
-    ;;
-  --install-guard)
-    instalar_guardiao
-    exit 0
-    ;;
-  -h|--help)
-    echo "smb-wizard.sh                 menu"
-    echo "smb-wizard.sh --guard-all     converte todas as montagens SMB para o modo guardião / switch every SMB mount to guard mode"
-    echo "smb-wizard.sh --install-guard instala ou atualiza o guardião / install or update the guard"
-    exit 0
-    ;;
-esac
+# aplicar_dono_todas <usuario|"todos">: grava as permissões em todas as
+# montagens SMB; valem na próxima montagem (use --remount para já).
+aplicar_dono_todas() {
+  local u="$1" f opts
+  [[ "$u" == "todos" || "$u" == "all" ]] && u=""
+  if [[ -n "$u" ]] && ! id -u "$u" &>/dev/null; then
+    echo "$(msg owner_unknown) $u"; return 1
+  fi
+  coletar_montagens
+  for f in ${UNIT_FILES[@]+"${UNIT_FILES[@]}"}; do
+    opts="$(grep -m1 '^Options=' "$f" | cut -d= -f2-)"
+    opts="$(trocar_permissao "$opts" "$u")"
+    sudo sed -i "s|^Options=.*|Options=${opts}|" "$f"
+    echo "$(msg owner_set) $(basename "$f"): $(descrever_permissao "$opts")"
+  done
+  sudo systemctl daemon-reload
+}
+
+if (( $# > 0 )); then
+  CLI_GUARD=0; CLI_OWNER=""; CLI_REMOUNT=0; CLI_INSTALL=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --guard-all)     CLI_GUARD=1 ;;
+      --install-guard) CLI_INSTALL=1 ;;
+      --owner)         CLI_OWNER="${2:?--owner <usuario|todos>}"; shift ;;
+      --remount)       CLI_REMOUNT=1 ;;
+      -h|--help)
+        echo "sudo smb-wizard.sh                              menu"
+        echo "sudo smb-wizard.sh --guard-all                  todas as montagens SMB no modo guardião / every SMB mount in guard mode"
+        echo "sudo smb-wizard.sh --owner <usuario|todos>      quem pode usar os arquivos / who may use the files"
+        echo "sudo smb-wizard.sh --remount                    remonta todas, parando e religando os dependentes / remount all"
+        echo "sudo smb-wizard.sh --install-guard              instala ou atualiza o guardião / install or update the guard"
+        echo "Ex.: sudo smb-wizard.sh --guard-all --owner \"\$USER\" --remount"
+        exit 0
+        ;;
+      *) echo "?? $1 (--help)"; exit 2 ;;
+    esac
+    shift
+  done
+  (( CLI_GUARD == 1 )) && { converter_todas_guardiao || exit 1; }
+  (( CLI_INSTALL == 1 && CLI_GUARD == 0 )) && instalar_guardiao
+  [[ -n "$CLI_OWNER" ]] && { echo; aplicar_dono_todas "$CLI_OWNER" || exit 1; }
+  if (( CLI_REMOUNT == 1 )); then
+    echo
+    coletar_montagens
+    remontar_montagens ${UNIT_FILES[@]+"${UNIT_FILES[@]}"}
+  fi
+  exit 0
+fi
 
 # A checagem roda uma vez só. Se algo faltava, pausa para a pessoa ler antes de
 # o menu rolar a tela.
