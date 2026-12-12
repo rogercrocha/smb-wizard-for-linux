@@ -158,16 +158,19 @@ what you want to do:
 1. **Connect folders from a NAS or another computer** — the wizard:
    1. looks for NAS devices and computers on the network and shows each one by
       name and brand;
-   2. asks for the NAS's user name and password and checks them right away,
+   2. checks first which folders are open to guests, tests whether a guest can
+      read them and write to them (creating and removing a hidden test folder),
+      and offers to connect those first, with no password;
+   3. asks for the NAS's user name and password and checks them right away,
       saying in plain words whether the password, the server or the folder was
       wrong;
-   3. lists the folders that login can see, to tick;
-   4. says where they will show up (`/mnt/<name>`, or your home folder on
+   4. lists the folders that login can see, to tick;
+   5. says where they will show up (`/mnt/<name>`, or your home folder on
       immutable systems), and offers to move aside any local files already in
       that place;
-   5. asks who may open the files (only you, another user, or everyone);
-   6. if Docker is installed, asks whether a container uses these folders;
-   7. explains the plan in sentences, with the technical details one key away,
+   6. asks who may open the files (only you, another user, or everyone);
+   7. if Docker is installed, asks whether a container uses these folders;
+   8. explains the plan in sentences, with the technical details one key away,
       and connects, showing how many items each folder has.
 
    It always uses [guard mode](#guard-mode) and lets the client and the NAS
@@ -717,16 +720,19 @@ que você quer fazer:
 1. **Conectar pastas do NAS ou de outro computador** — o assistente:
    1. procura NAS e computadores na rede e mostra cada um pelo nome e pela
       marca;
-   2. pede o usuário e a senha do NAS e confere na hora, dizendo em palavras
+   2. confere antes quais pastas estão abertas a visitantes, testa se um
+      visitante consegue ler e gravar nelas (criando e apagando uma pasta oculta
+      de teste) e oferece conectá-las primeiro, sem senha;
+   3. pede o usuário e a senha do NAS e confere na hora, dizendo em palavras
       simples se o erro foi a senha, o servidor ou a pasta;
-   3. lista as pastas que esse login enxerga, para marcar;
-   4. diz onde elas vão aparecer (`/mnt/<nome>`, ou a pasta pessoal em sistemas
+   4. lista as pastas que esse login enxerga, para marcar;
+   5. diz onde elas vão aparecer (`/mnt/<nome>`, ou a pasta pessoal em sistemas
       imutáveis) e oferece guardar à parte os arquivos locais que já estiverem
       nesse lugar;
-   5. pergunta quem pode abrir os arquivos (só você, outro usuário ou todos);
-   6. se o Docker estiver instalado, pergunta se algum contêiner usa essas
+   6. pergunta quem pode abrir os arquivos (só você, outro usuário ou todos);
+   7. se o Docker estiver instalado, pergunta se algum contêiner usa essas
       pastas;
-   7. explica o plano em frases, com os detalhes técnicos a uma tecla, e
+   8. explica o plano em frases, com os detalhes técnicos a uma tecla, e
       conecta, mostrando quantos itens cada pasta tem.
 
    Ele sempre usa o [modo guardião](#modo-guardião) e deixa o cliente e o NAS

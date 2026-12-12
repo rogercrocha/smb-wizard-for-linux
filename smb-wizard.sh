@@ -2134,14 +2134,21 @@ provisionar_montagem() {
     sudo chattr +i "$mountpoint" 2>/dev/null || true
   fi
 
-  echo "$(msg creating_cred) $cred_file"
-  sudo touch "$cred_file"
-  sudo chown root:root "$cred_file"
-  sudo chmod 600 "$cred_file"
-  msg writing_cred; echo
-  printf 'username=%s\npassword=%s\n' "$username" "$password" \
-    | sudo tee "$cred_file" > /dev/null
-  [[ -n "$domain" ]] && printf 'domain=%s\n' "$domain" | sudo tee -a "$cred_file" > /dev/null
+  # Sem usuário = pasta aberta a visitantes: monta com "guest", sem credencial.
+  # No user = folder open to guests: mounted with "guest", no credentials file.
+  local cred_opt="credentials=$cred_file"
+  if [[ -z "$username" ]]; then
+    cred_opt="guest"
+  else
+    echo "$(msg creating_cred) $cred_file"
+    sudo touch "$cred_file"
+    sudo chown root:root "$cred_file"
+    sudo chmod 600 "$cred_file"
+    msg writing_cred; echo
+    printf 'username=%s\npassword=%s\n' "$username" "$password" \
+      | sudo tee "$cred_file" > /dev/null
+    [[ -n "$domain" ]] && printf 'domain=%s\n' "$domain" | sudo tee -a "$cred_file" > /dev/null
+  fi
 
   if (( wait_deadline > 0 )); then
     wait_unit="$(wait_unit_name "$unit_name")"
@@ -2155,7 +2162,7 @@ provisionar_montagem() {
     "SMB Mount $mountpoint ($share)" \
     "//$server/$share" \
     "$mountpoint" \
-    "credentials=$cred_file,vers=$smbver,iocharset=utf8,$(opcoes_permissao "${MOUNT_OWNER-$(dono_padrao)}"),_netdev" \
+    "$cred_opt,vers=$smbver,iocharset=utf8,$(opcoes_permissao "${MOUNT_OWNER-$(dono_padrao)}"),_netdev" \
     "$boot_mode" \
     "$mount_timeout" \
     "$wait_unit"
@@ -4069,6 +4076,38 @@ entrou_como_visitante() {
   (( igual == 1 ))
 }
 
+# sondar_publicas <servidor> -> PUB_SHARES, PUB_ACESSO
+# Lista as pastas que um visitante vê e, em cada uma, testa a leitura (ls) e a
+# escrita (cria e apaga na hora uma pasta oculta .smb-wizard-teste-N).
+# Lists the folders a guest can see and tests reading (ls) and writing (creates
+# and immediately removes a hidden .smb-wizard-teste-N folder) on each one.
+sondar_publicas() {
+  local srv="$1" sh marca out
+  local auth=(-N)
+  PUB_SHARES=(); PUB_ACESSO=()
+  if ! listar_shares "$srv" "" "" ""; then
+    # Alguns servidores recusam a sessão anônima mas aceitam o usuário guest.
+    # Some servers refuse the anonymous session but take the guest user.
+    listar_shares "$srv" "guest%" "" "" || return 0
+    auth=(-U "guest%")
+  fi
+  for sh in "${SHARE_LIST[@]}"; do
+    out="$(timeout 15 smbclient "//$srv/$sh" "${auth[@]}" -c 'ls' 2>&1 || true)"
+    [[ "$out" == *NT_STATUS* || -z "$out" ]] && continue
+    marca=".smb-wizard-teste-$RANDOM"
+    out="$(timeout 15 smbclient "//$srv/$sh" "${auth[@]}" -c "mkdir $marca" 2>&1 || true)"
+    PUB_SHARES+=("$sh")
+    if [[ "$out" == *NT_STATUS* ]]; then
+      PUB_ACESSO+=("$(t 'só leitura' 'read only')")
+    else
+      timeout 15 smbclient "//$srv/$sh" "${auth[@]}" -c "rmdir $marca" &>/dev/null || true
+      PUB_ACESSO+=("$(t 'leitura e escrita' 'read and write')")
+    fi
+  done
+  SHARE_LIST=(); SHARE_COMMENTS=()
+  return 0
+}
+
 # ── Conectar / connect ───────────────────────────────────────────────────────
 
 assistente_conectar() {
@@ -4081,7 +4120,40 @@ assistente_conectar() {
 
   encontrar_servidor
   [[ -n "$SERVIDOR" ]] || return 0
-  local SERVER="$SERVIDOR"
+  local SERVER="$SERVIDOR" i
+  CONECTADAS_AGORA=()
+
+  # Pastas públicas primeiro: não pedem senha e são as mais simples de conectar.
+  # Public folders first: no password needed, the simplest ones to connect.
+  echo
+  say "Vendo se este NAS tem pastas abertas a visitantes, que não pedem senha..." \
+      "Checking whether this NAS has folders open to guests, which need no password..."
+  sondar_publicas "$SERVER"
+  if (( ${#PUB_SHARES[@]} > 0 )); then
+    echo
+    say "Encontrei pastas abertas a visitantes:" "I found folders open to guests:"
+    for i in "${!PUB_SHARES[@]}"; do echo "    - ${PUB_SHARES[$i]}: ${PUB_ACESSO[$i]}"; done
+    say "  Qualquer pessoa na sua rede abre essas pastas, sem senha." \
+        "  Anyone on your network can open these folders, without a password."
+    echo
+    menu_select "$(t 'Conectar as pastas públicas primeiro (recomendado)' 'Connect the public folders first (recommended)')" \
+                "$(t 'Pular e entrar com usuário e senha' 'Skip them and log in with a user and password')" \
+                "$(t 'Voltar' 'Back')"
+    case "$SELECTED_INDEX" in
+      1)
+        SHARE_LIST=("${PUB_SHARES[@]}"); SHARE_COMMENTS=("${PUB_ACESSO[@]}")
+        conectar_pastas "$SERVER" "" "" ""
+        echo
+        sim_nao "Quer conectar também pastas que pedem usuário e senha?" \
+                "Do you also want folders that need a user name and password?" n || return 0
+        ;;
+      2) ;;
+      *) return 0 ;;
+    esac
+  else
+    say "Nenhuma pasta aberta a visitantes. Vamos entrar com usuário e senha." \
+        "No folder is open to guests. Let's log in with a user name and password."
+  fi
 
   # Login: a própria listagem das pastas confere a senha.
   # Login: listing the folders is what checks the password.
@@ -4130,13 +4202,36 @@ assistente_conectar() {
     tentativa=$((tentativa + 1))
   done
 
+  # O que já foi conectado como público nesta rodada sai da lista.
+  # What was already connected as public in this run leaves the list.
+  if (( ${#CONECTADAS_AGORA[@]} > 0 )); then
+    local resto=() coment=() c
+    for i in "${!SHARE_LIST[@]}"; do
+      for c in "${CONECTADAS_AGORA[@]}"; do [[ "$c" == "${SHARE_LIST[$i]}" ]] && continue 2; done
+      resto+=("${SHARE_LIST[$i]}"); coment+=("${SHARE_COMMENTS[$i]}")
+    done
+    SHARE_LIST=(${resto[@]+"${resto[@]}"}); SHARE_COMMENTS=(${coment[@]+"${coment[@]}"})
+    (( ${#SHARE_LIST[@]} > 0 )) || { say "Não sobrou pasta para conectar." "No folder left to connect."; return 0; }
+  fi
+  conectar_pastas "$SERVER" "$USERNAME" "$PASSWORD" "$DOMAIN"
+}
+
+# conectar_pastas <servidor> <usuário|""> <senha> <domínio>
+# A partir de SHARE_LIST (e SHARE_COMMENTS): escolher, onde aparecem, conflitos,
+# quem abre, Docker, resumo e conexão. Usuário vazio = pastas de visitante.
+# From SHARE_LIST (and SHARE_COMMENTS): pick, location, conflicts, who opens,
+# Docker, summary and connection. Empty user = guest folders.
+conectar_pastas() {
+  local SERVER="$1" USERNAME="$2" PASSWORD="$3" DOMAIN="$4"
   # Pastas / folders
   echo
   say "Quais pastas você quer neste computador?" "Which folders do you want on this computer?"
   msg deps_hint; echo
   local slabels=() i
   for i in "${!SHARE_LIST[@]}"; do
-    if [[ -n "${SHARE_COMMENTS[$i]}" ]]; then slabels+=("${SHARE_LIST[$i]} ($(t 'descrição' 'description'): ${SHARE_COMMENTS[$i]})")
+    if [[ -z "$USERNAME" ]]; then
+      slabels+=("${SHARE_LIST[$i]} (${SHARE_COMMENTS[$i]})")
+    elif [[ -n "${SHARE_COMMENTS[$i]}" ]]; then slabels+=("${SHARE_LIST[$i]} ($(t 'descrição' 'description'): ${SHARE_COMMENTS[$i]})")
     else slabels+=("${SHARE_LIST[$i]}"); fi
   done
   menu_multiselect "${slabels[@]}"
@@ -4209,6 +4304,7 @@ assistente_conectar() {
     echo
     say "Vou fazer assim:" "Here is the plan:"
     say "  - Conectar $lista, do NAS $nas_nome." "  - Connect $lista, from the NAS $nas_nome."
+    [[ -z "$USERNAME" ]] && say "  - Sem senha: são pastas abertas a visitantes no NAS." "  - No password: these folders are open to guests on the NAS."
     say "  - Elas aparecem em $base." "  - They show up under $base."
     if [[ -n "$MOUNT_OWNER" ]]; then
       say "  - Só $MOUNT_OWNER (e o administrador) pode abrir os arquivos." "  - Only $MOUNT_OWNER (and the administrator) may open the files."
@@ -4225,7 +4321,7 @@ assistente_conectar() {
       2)
         echo
         for i in "${!finais[@]}"; do echo "    //$SERVER/${finais[$i]} -> ${destinos[$i]}"; done
-        echo "    Options=credentials=/etc/samba-cred-...,vers=default,iocharset=utf8,$(opcoes_permissao "$MOUNT_OWNER"),_netdev,nofail"
+        echo "    Options=$( [[ -z "$USERNAME" ]] && echo guest || echo 'credentials=/etc/samba-cred-...'),vers=default,iocharset=utf8,$(opcoes_permissao "$MOUNT_OWNER"),_netdev,nofail"
         echo "    $(boot_mode_label 4), smb-wizard-guard.timer"
         echo "    RequiresMountsFor: ${DEP_SERVICES:-$(t 'nenhum' 'none')}"
         echo "    $(t 'Credenciais' 'Credentials'): /etc/samba-cred-*.cred (0600, root)"
@@ -4262,6 +4358,7 @@ assistente_conectar() {
       local itens
       itens="$(timeout 5 find "$mp" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l || echo '?')"
       say "conectada, $itens itens, em $mp" "connected, $itens items, at $mp"
+      CONECTADAS_AGORA+=("$sh")
     else
       say "não conectou." "did not connect."
     fi
@@ -4274,6 +4371,11 @@ assistente_conectar() {
 
 trocar_senha() {
   local f="$1" cred="$2" what="$3" usuario dominio senha="" rc tentativa=1
+  if [[ ",$(grep -m1 '^Options=' "$f" | cut -d= -f2-)," == *,guest,* ]]; then
+    say "Esta pasta é aberta a visitantes e não usa senha. Para passar a entrar com usuário e senha, desconecte-a e conecte de novo escolhendo \"Pular e entrar com usuário e senha\"." \
+        "This folder is open to guests and uses no password. To log in with a user name and password instead, disconnect it and connect again choosing \"Skip them and log in with a user and password\"."
+    return
+  fi
   if [[ -z "$cred" ]] || ! sudo test -f "$cred"; then
     say "Não achei o arquivo da senha desta pasta. Use Avançado > Editar." \
         "I could not find this folder's password file. Use Advanced > Edit."
