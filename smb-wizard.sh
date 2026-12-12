@@ -116,8 +116,8 @@ msg_pt() {
     rec_names)       echo "    2. Compartilhamentos sem espaços e sem acentos dão menos trabalho depois." ;;
     rec_names2)      echo "       O wizard lida com eles, mas o caminho local sai diferente do nome do" ;;
     rec_names3)      echo "       share, e espaços atrapalham em docker-compose e no fstab." ;;
-    rec_boot)        echo "    3. Se o servidor liga mais devagar que esta máquina, escolha o modo de" ;;
-    rec_boot2)       echo "       boot \"esperar\" e aceite a espera pelo servidor." ;;
+    rec_boot)        echo "    3. Se o servidor pode ligar depois desta máquina ou reiniciar sozinho, escolha" ;;
+    rec_boot2)       echo "       o modo de boot \"guardião\": o boot não trava e a montagem volta sozinha." ;;
     hint_ip1)        echo "    DICA: você está montando por IP. Se ele vier de DHCP, reserve-o no" ;;
     hint_ip2)        echo "          roteador — senão a montagem quebra quando o endereço mudar." ;;
     hint_name_q)     echo "Usar o nome em vez do IP? (sobrevive a troca de endereço) [Y/n]: " ;;
@@ -253,6 +253,20 @@ msg_pt() {
     generating_wait) echo "==> Gerando serviço de espera pelo servidor:" ;;
     removing_wait)   echo "==> Removendo serviços de espera pelo servidor..." ;;
     wait_srv_none)   echo "(sem espera pelo servidor)" ;;
+    boot_opt_guard)  echo "Guardião: não trava o boot e monta quando o servidor aparecer, inclusive depois de ele reiniciar (recomendado)" ;;
+    boot_mode_guard) echo "guardião (monta quando o servidor aparecer)" ;;
+    guard_hint1)     echo "O guardião é um timer que roda a cada 30 s: monta o que estiver desmontado assim que o" ;;
+    guard_hint2)     echo "servidor responder, remonta o que travar depois de o servidor reiniciar e religa os" ;;
+    guard_hint3)     echo "serviços que dependem da montagem (ex.: Docker). O boot nunca fica esperando." ;;
+    guard_installing) echo "==> Instalando o guardião das montagens:" ;;
+    guard_installed) echo "    Guardião ativo:" ;;
+    guard_removing)  echo "==> Nenhuma montagem usa mais o guardião; removendo-o..." ;;
+    migrate_title)   echo "==> Convertendo montagens SMB para o modo guardião" ;;
+    migrate_unit)    echo "    Convertida:" ;;
+    migrate_skip)    echo "    Já está no modo guardião:" ;;
+    migrate_none)    echo "Nenhuma montagem SMB encontrada." ;;
+    migrate_done)    echo "Pronto. As montagens ativas continuam montadas; o novo modo vale a partir de agora e no próximo boot." ;;
+    need_root)       echo "ERRO: rode com sudo." ;;
   esac
 }
 
@@ -349,8 +363,8 @@ msg_en() {
     rec_names)       echo "    2. Share names without spaces or accents save you trouble later." ;;
     rec_names2)      echo "       The wizard handles them, but the local path ends up different from the" ;;
     rec_names3)      echo "       share name, and spaces get in the way in docker-compose and fstab." ;;
-    rec_boot)        echo "    3. If the server boots slower than this machine, pick the \"wait\" boot" ;;
-    rec_boot2)       echo "       mode and accept the server wait." ;;
+    rec_boot)        echo "    3. If the server may come up after this machine or reboot on its own, pick" ;;
+    rec_boot2)       echo "       the \"guard\" boot mode: boot never blocks and the mount comes back by itself." ;;
     hint_ip1)        echo "    TIP: you are mounting by IP. If it comes from DHCP, reserve it on the" ;;
     hint_ip2)        echo "         router — otherwise the mount breaks when the address changes." ;;
     hint_name_q)     echo "Use the name instead of the IP? (survives an address change) [Y/n]: " ;;
@@ -486,6 +500,20 @@ msg_en() {
     generating_wait) echo "==> Generating server-wait service:" ;;
     removing_wait)   echo "==> Removing server-wait services..." ;;
     wait_srv_none)   echo "(no server wait)" ;;
+    boot_opt_guard)  echo "Guard: never blocks boot and mounts as soon as the server shows up, also after it reboots (recommended)" ;;
+    boot_mode_guard) echo "guard (mounts when the server shows up)" ;;
+    guard_hint1)     echo "The guard is a timer that runs every 30 s: it mounts whatever is unmounted as soon as the" ;;
+    guard_hint2)     echo "server answers, remounts what got stuck after the server rebooted and brings back the" ;;
+    guard_hint3)     echo "services that depend on the mount (e.g. Docker). Boot never waits." ;;
+    guard_installing) echo "==> Installing the mount guard:" ;;
+    guard_installed) echo "    Guard active:" ;;
+    guard_removing)  echo "==> No mount uses the guard anymore; removing it..." ;;
+    migrate_title)   echo "==> Converting SMB mounts to guard mode" ;;
+    migrate_unit)    echo "    Converted:" ;;
+    migrate_skip)    echo "    Already in guard mode:" ;;
+    migrate_none)    echo "No SMB mounts found." ;;
+    migrate_done)    echo "Done. Active mounts stay mounted; the new mode applies from now on and at next boot." ;;
+    need_root)       echo "ERROR: run with sudo." ;;
   esac
 }
 
@@ -998,11 +1026,28 @@ status_unidade() {
 # Mode 1 - do not wait: nofail + WantedBy=multi-user.target.
 # Mode 2 - wait, non-blocking: nofail + Before/WantedBy=remote-fs.target.
 # Mode 3 - wait and require: no nofail + Before/RequiredBy=remote-fs.target.
+#
+# Modo 4 - guardião: nofail + WantedBy=multi-user.target, sem ordem contra o
+#          remote-fs.target, e o timer smb-wizard-guard tenta de novo a cada 30 s
+#          enquanto o servidor não estiver pronto e remonta se a montagem travar.
+#          Os modos 2 e 3 seguram o remote-fs.target, e com ele o
+#          systemd-user-sessions: enquanto o servidor não responde, ninguém
+#          consegue logar e os serviços de usuário (linger) não sobem.
+# Mode 4 - guard: nofail + WantedBy=multi-user.target, not ordered against
+#          remote-fs.target; the smb-wizard-guard timer retries every 30 s while
+#          the server is not ready and remounts if the mount gets stuck.
+#          Modes 2 and 3 hold remote-fs.target, and with it
+#          systemd-user-sessions: while the server is silent nobody can log in
+#          and user services (linger) do not start.
 
-# unit_boot_mode <unit_file> -> 1 | 2 | 3
+GUARD_MARK="# smb-wizard: guard"
+
+# unit_boot_mode <unit_file> -> 1 | 2 | 3 | 4
 unit_boot_mode() {
   local f="$1"
-  if grep -q '^RequiredBy=remote-fs.target' "$f" 2>/dev/null; then
+  if grep -qxF "$GUARD_MARK" "$f" 2>/dev/null; then
+    echo 4
+  elif grep -q '^RequiredBy=remote-fs.target' "$f" 2>/dev/null; then
     echo 3
   elif grep -q '^WantedBy=remote-fs.target' "$f" 2>/dev/null; then
     echo 2
@@ -1017,6 +1062,7 @@ boot_mode_label() {
   case "$1" in
     2) label="$(msg boot_mode_wait)" ;;
     3) label="$(msg boot_mode_require)" ;;
+    4) label="$(msg boot_mode_guard)" ;;
     *) label="$(msg boot_mode_nowait)" ;;
   esac
   if [[ -n "${2:-}" ]]; then
@@ -1089,6 +1135,16 @@ After=$wait_unit"
   fi
 
   case "$mode" in
+    4)
+      # Wants em vez de Requires: sem rede a tentativa falha e o guardião repete.
+      # Wants instead of Requires: with no network the attempt fails and the guard retries.
+      deps="$GUARD_MARK
+Wants=network-online.target
+After=network-online.target"
+      opts="${opts},nofail"
+      [[ "$opts" == *echo_interval=* ]] || opts="${opts},echo_interval=10"
+      install_line="WantedBy=multi-user.target"
+      ;;
     2)
       opts="${opts},nofail"
       deps="${deps}
@@ -1182,9 +1238,262 @@ remover_unidade_espera() {
   name="$(wait_unit_name "$esc")"
   file="$UNIT_DIR/$name"
   [[ -f "$file" ]] || return 0
-  sudo systemctl disable --now "$name" &>/dev/null || true
+  # Sem --now: a montagem tem Requires= neste serviço, e pará-lo agora
+  # desmontaria o compartilhamento (e pararia o Docker junto). Ele é um oneshot
+  # sem processo; some no próximo boot.
+  # No --now: the mount has Requires= on this service, and stopping it now would
+  # unmount the share (and stop Docker with it). It is a oneshot with no
+  # process; it is gone at next boot.
+  sudo systemctl disable "$name" &>/dev/null || true
   sudo rm -f "$file"
   echo "$(msg removed) $file"
+}
+
+# ── Guardião / guard ─────────────────────────────────────────────────────────
+#
+# Um script pequeno, um serviço oneshot e um timer de 30 s. O script só mexe
+# nas unidades .mount marcadas com GUARD_MARK e habilitadas. Fica gravado em
+# GUARD_BIN para não depender deste wizard estar presente depois.
+# A small script, a oneshot service and a 30 s timer. The script only touches
+# .mount units marked with GUARD_MARK and enabled. It is written to GUARD_BIN so
+# it does not depend on this wizard being around later.
+
+GUARD_BIN="/usr/local/sbin/smb-wizard-guard"
+GUARD_NAME="smb-wizard-guard"
+GUARD_HOOKS="/etc/smb-wizard/after-mount.d"
+
+conteudo_guardiao() {
+  cat <<'GUARD'
+#!/usr/bin/env bash
+# smb-wizard-guard: gerado pelo smb-wizard.sh / generated by smb-wizard.sh
+# https://github.com/rogercrocha/smb-wizard-for-linux
+#
+# Para cada montagem SMB no modo guardião (linha "# smb-wizard: guard" na
+# unidade .mount, unidade habilitada):
+#   - servidor fora do ar: não faz nada (o kernel reconecta sozinho quando ele
+#     voltar; se não reconectar, a próxima regra resolve);
+#   - desmontada com o servidor no ar: monta (com espera crescente entre
+#     tentativas que falham, para não bloquear o IP por excesso de logins);
+#   - montada mas sem responder, duas rodadas seguidas, com o servidor no ar:
+#     desmonta (lazy) e monta de novo;
+#   - depois, liga ou reinicia os serviços que dependem dela (drop-ins
+#     10-smb-wizard-*.conf, ex.: docker.service), uma vez só por rodada, e roda
+#     os ganchos executáveis de /etc/smb-wizard/after-mount.d/ com os pontos de
+#     montagem que voltaram como argumentos.
+# For each guard-mode SMB mount: mount it when its server answers, remount it if
+# it stays stuck while the server is up, then start or restart its dependent
+# services and run the after-mount hooks.
+
+set -u
+export LC_ALL=C
+
+UNIT_DIR="/etc/systemd/system"
+STATE="/run/smb-wizard-guard"
+HOOKS="/etc/smb-wizard/after-mount.d"
+MARK="# smb-wizard: guard"
+PORT=445
+STALE_RUNS=2
+PROBE_SECS=10
+BACKOFF_MAX=120
+
+mkdir -p "$STATE"
+exec 9>"$STATE/lock"
+flock -n 9 || exit 0
+
+now() { date +%s; }
+alcanca() { timeout 3 bash -c "exec 3<>/dev/tcp/$1/$PORT" 2>/dev/null; }
+montado() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
+responde() { timeout -s KILL "$PROBE_SECS" stat -f -- "$1" >/dev/null 2>&1; }
+chave() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+
+# dependentes <esc> -> serviços com drop-in do smb-wizard para esta montagem
+dependentes() {
+  local d
+  for d in "$UNIT_DIR"/*.d/10-smb-wizard-"$1".conf; do
+    [[ -f "$d" ]] || continue
+    d="$(basename "$(dirname "$d")")"
+    echo "${d%.d}"
+  done
+}
+
+voltaram=()
+declare -A servidor_falhou=()
+
+for f in "$UNIT_DIR"/*.mount; do
+  [[ -f "$f" ]] || continue
+  grep -qxF "$MARK" "$f" || continue
+  unit="$(basename "$f")"
+  esc="${unit%.mount}"
+  systemctl is-enabled -q "$unit" 2>/dev/null || continue
+
+  what="$(grep -m1 '^What=' "$f" | cut -d= -f2-)"
+  where="$(grep -m1 '^Where=' "$f" | cut -d= -f2-)"
+  srv="${what#//}"; srv="${srv%%/*}"
+  k="$(chave "$srv")"
+  presa="$STATE/$esc.presa"
+
+  [[ -n "${servidor_falhou[$srv]:-}" ]] && continue
+
+  if montado "$where"; then
+    if responde "$where"; then
+      rm -f "$presa"
+      continue
+    fi
+    if ! alcanca "$srv"; then
+      rm -f "$presa"
+      continue
+    fi
+    n=$(( $(cat "$presa" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$presa"
+    if (( n < STALE_RUNS )); then
+      echo "$where: não responde com o servidor no ar ($n/$STALE_RUNS)"
+      continue
+    fi
+    echo "$where: montagem presa; desmontando para montar de novo"
+    umount -l "$where" || { echo "$where: umount falhou"; continue; }
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      montado "$where" || break
+      sleep 0.5
+    done
+  fi
+  rm -f "$presa"
+
+  # Dependentes ficam marcados até a montagem voltar, mesmo que leve várias rodadas.
+  # Dependents stay flagged until the mount is back, even across several runs.
+  while read -r dep; do
+    [[ -n "$dep" ]] && echo "$dep" > "$STATE/dep-$(chave "$dep")"
+  done < <(dependentes "$esc")
+
+  alcanca "$srv" || continue
+
+  # Espera crescente por servidor: 30 s, 60 s, 120 s... até BACKOFF_MAX.
+  # Per-server growing backoff: 30 s, 60 s, 120 s... up to BACKOFF_MAX.
+  proxima="$(cat "$STATE/srv-$k.proxima" 2>/dev/null || echo 0)"
+  (( $(now) >= proxima )) || continue
+
+  # Pasta vazia e imutável: com o share fora, nada grava no disco local por engano.
+  # Empty, immutable directory: with the share away nothing writes to local disk by mistake.
+  if [[ -d "$where" && -z "$(ls -A "$where" 2>/dev/null)" ]] && command -v chattr >/dev/null; then
+    chattr +i "$where" 2>/dev/null || true
+  fi
+
+  systemctl reset-failed "$unit" 2>/dev/null || true
+  if systemctl start "$unit" 2>/dev/null && montado "$where"; then
+    echo "$where: montado"
+    rm -f "$STATE/srv-$k.proxima" "$STATE/srv-$k.espera"
+    voltaram+=("$where")
+  else
+    espera="$(cat "$STATE/srv-$k.espera" 2>/dev/null || echo 15)"
+    espera=$(( espera * 2 )); (( espera > BACKOFF_MAX )) && espera=$BACKOFF_MAX
+    echo "$espera" > "$STATE/srv-$k.espera"
+    echo $(( $(now) + espera )) > "$STATE/srv-$k.proxima"
+    echo "$where: ainda não montou; nova tentativa em ${espera}s"
+    servidor_falhou[$srv]=1
+  fi
+done
+
+# Serviços dependentes: só quando todas as montagens de que dependem estão de pé.
+# Dependent services: only once every mount they depend on is up.
+for marca in "$STATE"/dep-*; do
+  [[ -f "$marca" ]] || continue
+  dep="$(cat "$marca")"
+  [[ -n "$dep" && -d "$UNIT_DIR/$dep.d" ]] || { rm -f "$marca"; continue; }
+
+  pronto=1
+  for d in "$UNIT_DIR/$dep.d"/10-smb-wizard-*.conf; do
+    [[ -f "$d" ]] || continue
+    w="$(grep -m1 '^RequiresMountsFor=' "$d" | cut -d= -f2-)"
+    [[ -n "$w" ]] || continue
+    if ! montado "$w" || ! responde "$w"; then pronto=0; break; fi
+  done
+  (( pronto == 1 )) || continue
+
+  if systemctl is-active -q "$dep"; then
+    echo "$dep: reiniciando (a montagem voltou)"
+    systemctl restart "$dep" || echo "$dep: restart falhou"
+  else
+    echo "$dep: ligando (a montagem voltou)"
+    systemctl reset-failed "$dep" 2>/dev/null || true
+    systemctl start "$dep" || echo "$dep: start falhou"
+  fi
+  rm -f "$marca"
+done
+
+if (( ${#voltaram[@]} > 0 )) && [[ -d "$HOOKS" ]]; then
+  for h in "$HOOKS"/*; do
+    [[ -f "$h" && -x "$h" ]] || continue
+    echo "gancho: $h"
+    timeout 300 "$h" "${voltaram[@]}" || echo "gancho falhou: $h"
+  done
+fi
+exit 0
+GUARD
+}
+
+# instalar_guardiao: grava (ou atualiza) o script, o serviço e o timer.
+instalar_guardiao() {
+  echo "$(msg guard_installing) $GUARD_BIN"
+  conteudo_guardiao | sudo tee "$GUARD_BIN" > /dev/null
+  sudo chown root:root "$GUARD_BIN"
+  sudo chmod 755 "$GUARD_BIN"
+
+  sudo tee "$UNIT_DIR/$GUARD_NAME.service" > /dev/null <<EOF
+[Unit]
+Description=smb-wizard guard: keep SMB mounts up
+
+[Service]
+Type=oneshot
+ExecStart=$GUARD_BIN
+TimeoutStartSec=15min
+EOF
+
+  sudo tee "$UNIT_DIR/$GUARD_NAME.timer" > /dev/null <<EOF
+[Unit]
+Description=smb-wizard guard: check SMB mounts every 30 s
+
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+EOF
+  sudo chmod 644 "$UNIT_DIR/$GUARD_NAME.service" "$UNIT_DIR/$GUARD_NAME.timer"
+
+  if [[ ! -d "$GUARD_HOOKS" ]]; then
+    sudo mkdir -p "$GUARD_HOOKS"
+    sudo tee "$GUARD_HOOKS/README" > /dev/null <<'EOF'
+Executáveis aqui rodam (como root) depois que o smb-wizard-guard monta ou
+remonta algo, com os pontos de montagem que voltaram como argumentos.
+Executables here run (as root) after smb-wizard-guard mounts or remounts
+something, with the mount points that came back as arguments.
+EOF
+  fi
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now "$GUARD_NAME.timer" > /dev/null 2>&1 || true
+  echo "$(msg guard_installed) $GUARD_NAME.timer"
+}
+
+# remover_guardiao_se_ocioso: sem nenhuma unidade marcada, o guardião sai.
+remover_guardiao_se_ocioso() {
+  local f
+  for f in "$UNIT_DIR"/*.mount; do
+    [[ -f "$f" ]] && grep -qxF "$GUARD_MARK" "$f" && return 0
+  done
+  [[ -f "$UNIT_DIR/$GUARD_NAME.timer" ]] || return 0
+  msg guard_removing; echo
+  sudo systemctl disable --now "$GUARD_NAME.timer" &>/dev/null || true
+  sudo rm -f "$UNIT_DIR/$GUARD_NAME.timer" "$UNIT_DIR/$GUARD_NAME.service" "$GUARD_BIN"
+  sudo systemctl daemon-reload
+}
+
+# liberar_pasta <mountpoint>: tira o +i posto pelo guardião (para rmdir/mv).
+liberar_pasta() {
+  command -v chattr &>/dev/null || return 0
+  mountpoint -q "$1" 2>/dev/null && return 0
+  sudo chattr -i "$1" 2>/dev/null || true
 }
 
 # Descobre serviços que plausivelmente consomem o compartilhamento. Só entram os
@@ -1289,11 +1598,17 @@ escolher_dependencias() {
 
 # detectar_docker -> define DOCKER_UNIT com o runtime de contêiner encontrado
 # Ordenar o docker.service atrás da montagem já cobre os projetos compose, que
-# se ordenam depois dele. E ordenação não reinicia nada: RequiresMountsFor só
-# diz "depois de", então mirar o serviço inteiro aqui não tem custo.
+# se ordenam depois dele. Atenção: RequiresMountsFor não é só ordem, ele implica
+# Requires=. Parar ou reiniciar a montagem com systemctl para o Docker junto, e
+# se a montagem falha no boot o Docker não sobe. No modo guardião isso é
+# desejado (contêiner nenhum grava na pasta vazia do cartão) e o guardião religa
+# ou reinicia o serviço depois que a montagem volta.
 # Ordering docker.service behind the mount already covers compose projects,
-# which order themselves after it. And ordering restarts nothing:
-# RequiresMountsFor only says "after", so aiming at the whole service is free.
+# which order themselves after it. Note: RequiresMountsFor is not just ordering,
+# it implies Requires=. Stopping or restarting the mount through systemctl stops
+# Docker too, and if the mount fails at boot Docker does not start. In guard
+# mode that is wanted (no container writes into the empty local directory) and
+# the guard starts or restarts the service once the mount is back.
 DOCKER_UNIT=""
 detectar_docker() {
   DOCKER_UNIT=""
@@ -1466,21 +1781,53 @@ listar_montagens() {
 # Compartilhado pelo modo manual e pelo automático, para os dois não divergirem.
 # Shared by the manual and automatic modes so the two cannot drift apart.
 # perguntar_opcoes_boot [manual|auto]
+# escolher_modo_boot [com_cancelar] -> BOOT_MODE (1-4; 0 = cancelado)
+# O guardião aparece primeiro por ser o recomendado; a numeração interna dos
+# modos não muda, para as unidades já gravadas continuarem valendo.
+# The guard is listed first as the recommended choice; the internal mode
+# numbers stay the same so already-written units keep their meaning.
+escolher_modo_boot() {
+  local labels=(
+    "$(msg boot_opt_guard)"
+    "$(msg boot_opt_nowait)"
+    "$(msg boot_opt_wait)"
+    "$(msg boot_opt_require)"
+  )
+  [[ -n "${1:-}" ]] && labels+=("$(msg cancel)")
+  menu_select "${labels[@]}"
+  case "$SELECTED_INDEX" in
+    1) BOOT_MODE=4 ;;
+    2) BOOT_MODE=1 ;;
+    3) BOOT_MODE=2 ;;
+    4) BOOT_MODE=3 ;;
+    *) BOOT_MODE=0 ;;
+  esac
+}
+
 perguntar_opcoes_boot() {
   local fluxo="${1:-manual}"
   echo
   msg boot_q; echo
-  menu_select \
-    "$(msg boot_opt_nowait)" \
-    "$(msg boot_opt_wait)" \
-    "$(msg boot_opt_require)"
-  BOOT_MODE="$SELECTED_INDEX"
-  (( BOOT_MODE >= 1 && BOOT_MODE <= 3 )) || BOOT_MODE=1
+  escolher_modo_boot
+  (( BOOT_MODE >= 1 )) || BOOT_MODE=4
 
   MOUNT_TIMEOUT=30
   DEP_SERVICES=""
   WAIT_DEADLINE=0
   (( BOOT_MODE > 1 )) || return 0
+
+  if (( BOOT_MODE == 4 )); then
+    echo
+    msg guard_hint1
+    msg guard_hint2
+    msg guard_hint3
+    if [[ "$fluxo" == "auto" ]]; then
+      perguntar_dependencias_simples
+    else
+      escolher_dependencias
+    fi
+    return 0
+  fi
 
   (( BOOT_MODE == 3 )) && { echo; msg boot_warn_require; echo; }
   echo
@@ -1569,7 +1916,10 @@ provisionar_montagem() {
         local_backup="${mountpoint}-local"
         msg moving; echo
         sudo mkdir -p "$local_backup"
-        sudo mv "$mountpoint"/. "$local_backup"/ 2>/dev/null || true
+        liberar_pasta "$mountpoint"
+        # "pasta/." não funciona com mv; mover cada item, inclusive ocultos.
+        # "dir/." does not work with mv; move each entry, hidden ones included.
+        sudo find "$mountpoint" -mindepth 1 -maxdepth 1 -exec mv -t "$local_backup"/ {} +
         echo "$(msg moved_to) $local_backup"
         ;;
       2) msg warn_proceed; echo ;;
@@ -1579,6 +1929,12 @@ provisionar_montagem() {
 
   echo "$(msg creating_mp) $mountpoint"
   sudo mkdir -p "$mountpoint"
+  # Guardião: pasta vazia imutável, para nada gravar no disco local sem o share.
+  # Guard: immutable empty directory, so nothing lands on local disk without the share.
+  if (( boot_mode == 4 )) && [[ -z "$(ls -A "$mountpoint" 2>/dev/null)" ]] \
+     && command -v chattr &>/dev/null; then
+    sudo chattr +i "$mountpoint" 2>/dev/null || true
+  fi
 
   echo "$(msg creating_cred) $cred_file"
   sudo touch "$cred_file"
@@ -1633,6 +1989,7 @@ provisionar_montagem() {
       [[ -n "$wait_unit" ]] && remover_unidade_espera "$unit_name" > /dev/null
       sudo systemctl daemon-reload
       sudo systemctl reset-failed "${unit_name}.mount" 2>/dev/null || true
+      liberar_pasta "$mountpoint"
       sudo rmdir "$mountpoint" 2>/dev/null || true
       msg rollback_done; echo
     else
@@ -1648,6 +2005,11 @@ provisionar_montagem() {
     # shellcheck disable=SC2086
     aplicar_dependencias "$unit_name" "$mountpoint" $deps
     sudo systemctl daemon-reload
+  fi
+
+  if (( boot_mode == 4 )); then
+    echo
+    instalar_guardiao
   fi
 
   echo
@@ -1802,7 +2164,7 @@ criar_montagem() {
     msg preflight_skipped; echo
   fi
 
-  if (( BOOT_MODE > 1 )); then
+  if (( BOOT_MODE == 2 || BOOT_MODE == 3 )); then
     echo
     verificar_wait_online
   fi
@@ -2128,7 +2490,7 @@ criar_montagem_auto() {
   confirm="${confirm:-n}"
   [[ "$confirm" == "y" || "$confirm" == "Y" ]] || { msg aborted; echo; return; }
 
-  if (( BOOT_MODE > 1 )); then
+  if (( BOOT_MODE == 2 || BOOT_MODE == 3 )); then
     echo
     verificar_wait_online
   fi
@@ -2205,15 +2567,11 @@ excluir_montagem() {
   elif (( SELECTED_INDEX == all_idx )); then
     SELECTED_UNITS=("${UNIT_FILES[@]}")
     SELECTED_WHERES=("${WHERES[@]}")
+    # Só as credenciais das montagens listadas: outras /etc/samba-cred*.cred
+    # podem pertencer a montagens que não são deste wizard.
+    # Only the listed mounts' credentials: other /etc/samba-cred*.cred files
+    # may belong to mounts this wizard does not manage.
     SELECTED_CREDS=("${CREDS[@]}")
-    for cred_file in /etc/samba-cred*.cred; do
-      [[ -f "$cred_file" ]] || continue
-      already=0
-      for c in ${SELECTED_CREDS[@]+"${SELECTED_CREDS[@]}"}; do
-        [[ "$c" == "$cred_file" ]] && already=1 && break
-      done
-      [[ $already -eq 0 ]] && SELECTED_CREDS+=("$cred_file") || true
-    done
   elif (( SELECTED_INDEX >= 1 && SELECTED_INDEX <= n )); then
     IDX=$((SELECTED_INDEX - 1))
     SELECTED_UNITS=("${UNIT_FILES[$IDX]}")
@@ -2280,8 +2638,11 @@ excluir_montagem() {
     echo "$(msg removed) $cred_file"
   done
 
+  remover_guardiao_se_ocioso
+
   msg removing_dirs; echo
   for mountpoint in "${SELECTED_WHERES[@]}"; do
+    liberar_pasta "$mountpoint"
     sudo rmdir "$mountpoint" 2>/dev/null \
       && echo "$(msg removed) $mountpoint" \
       || echo "$(msg ignored_dir) $mountpoint"
@@ -2406,20 +2767,21 @@ editar_montagem() {
       echo "$(msg current_boot) $(boot_mode_label "$CUR_MODE" "$CUR_WAIT")"
       echo
       msg boot_q; echo
-      menu_select \
-        "$(msg boot_opt_nowait)" \
-        "$(msg boot_opt_wait)" \
-        "$(msg boot_opt_require)" \
-        "$(msg cancel)"
-      NEW_MODE="$SELECTED_INDEX"
-      if (( NEW_MODE == 0 || NEW_MODE == 4 )); then
+      escolher_modo_boot com_cancelar
+      NEW_MODE="$BOOT_MODE"
+      if (( NEW_MODE == 0 )); then
         msg cancelled; echo
         return
       fi
 
       NEW_TMO=30
       NEW_DEADLINE=0
-      if (( NEW_MODE > 1 )); then
+      if (( NEW_MODE == 4 )); then
+        echo
+        msg guard_hint1
+        msg guard_hint2
+        msg guard_hint3
+      elif (( NEW_MODE > 1 )); then
         (( NEW_MODE == 3 )) && { echo; msg boot_warn_require; echo; }
         echo
         read -rp "$(msg ask_boot_timeout)" NEW_TMO
@@ -2450,7 +2812,7 @@ editar_montagem() {
       # nofail is re-applied by gerar_unidade according to the chosen mode.
       OPTS="$(sed -E 's/(^|,)nofail(,|$)/\1/; s/,$//; s/^,//' <<< "$OPTS")"
 
-      if (( NEW_MODE > 1 )); then
+      if (( NEW_MODE == 2 || NEW_MODE == 3 )); then
         echo
         verificar_wait_online
       fi
@@ -2475,6 +2837,9 @@ editar_montagem() {
       echo "$(msg generating) $TARGET_UNIT"
       gerar_unidade "$TARGET_UNIT" "$DESC" "$WHAT" "$WHERE" "$OPTS" "$NEW_MODE" "$NEW_TMO" "$NEW_WAIT"
       REENABLE=1
+      # Trocar só o modo não pede remontar: vale a partir de agora e no boot.
+      # Switching only the mode needs no remount: it applies from now and at boot.
+      REMOUNT=0
       ;;
     4)
       local ESC CUR_DEPS
@@ -2517,6 +2882,11 @@ editar_montagem() {
     echo "$(msg enabling) $UNIT_NAME"
     sudo systemctl disable "$UNIT_NAME" &>/dev/null || true
     sudo systemctl enable "$UNIT_NAME" || true
+    if [[ "$(unit_boot_mode "$TARGET_UNIT")" == 4 ]]; then
+      instalar_guardiao
+    else
+      remover_guardiao_se_ocioso
+    fi
   fi
 
   if (( REMOUNT == 1 )) && mountpoint -q "$TARGET_WHERE" 2>/dev/null; then
@@ -2534,6 +2904,76 @@ editar_montagem() {
 # ╔══════════════════════════════════════════════════════════════╗
 # ║  MENU PRINCIPAL                                              ║
 # ╚══════════════════════════════════════════════════════════════╝
+
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  LINHA DE COMANDO / COMMAND LINE                             ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+# converter_todas_guardiao: passa todas as montagens SMB para o modo 4 sem
+# desmontar nada. Para quem já tem montagens nos modos de espera e quer o
+# guardião de uma vez (sudo ./smb-wizard.sh --guard-all).
+# converter_todas_guardiao: switches every SMB mount to mode 4 without
+# unmounting anything (sudo ./smb-wizard.sh --guard-all).
+converter_todas_guardiao() {
+  local f unit esc desc what where opts
+  local bak
+  bak="/etc/smb-wizard/backup/$(date +%Y-%m-%d-%H%M%S)"
+  coletar_montagens
+  if (( ${#UNIT_FILES[@]} == 0 )); then
+    msg migrate_none; echo
+    return 0
+  fi
+  msg migrate_title; echo
+  for f in "${UNIT_FILES[@]}"; do
+    unit="$(basename "$f")"
+    esc="${unit%.mount}"
+    if [[ "$(unit_boot_mode "$f")" == 4 ]]; then
+      echo "$(msg migrate_skip) $unit"
+      continue
+    fi
+    desc="$(grep -m1 '^Description=' "$f" | cut -d= -f2-)"
+    what="$(grep -m1 '^What=' "$f" | cut -d= -f2-)"
+    where="$(grep -m1 '^Where=' "$f" | cut -d= -f2-)"
+    opts="$(grep -m1 '^Options=' "$f" | cut -d= -f2-)"
+    opts="$(sed -E 's/(^|,)nofail(,|$)/\1/; s/,$//; s/^,//' <<< "$opts")"
+    # Cópia do que existia, para desfazer à mão se preciso.
+    # Copy of what was there, to undo by hand if needed.
+    sudo mkdir -p "$bak"
+    sudo cp -p "$f" "$bak"/
+    [[ -f "$UNIT_DIR/$(wait_unit_name "$esc")" ]] && sudo cp -p "$UNIT_DIR/$(wait_unit_name "$esc")" "$bak"/
+    if [[ -n "$(unit_wait_unit "$f")" ]]; then
+      remover_unidade_espera "$esc" > /dev/null || true
+    fi
+    gerar_unidade "$f" "$desc" "$what" "$where" "$opts" 4 30 ""
+    validar_unidade "$f" > /dev/null || { msg unit_error; echo; return 1; }
+    sudo systemctl daemon-reload
+    sudo systemctl disable "$unit" &>/dev/null || true
+    sudo systemctl enable "$unit" &>/dev/null || true
+    echo "$(msg migrate_unit) $unit"
+  done
+  sudo systemctl daemon-reload
+  instalar_guardiao
+  echo
+  [[ -d "$bak" ]] && echo "    backup: $bak"
+  msg migrate_done; echo
+}
+
+case "${1:-}" in
+  --guard-all)
+    converter_todas_guardiao
+    exit $?
+    ;;
+  --install-guard)
+    instalar_guardiao
+    exit 0
+    ;;
+  -h|--help)
+    echo "smb-wizard.sh                 menu"
+    echo "smb-wizard.sh --guard-all     converte todas as montagens SMB para o modo guardião / switch every SMB mount to guard mode"
+    echo "smb-wizard.sh --install-guard instala ou atualiza o guardião / install or update the guard"
+    exit 0
+    ;;
+esac
 
 # A checagem roda uma vez só. Se algo faltava, pausa para a pessoa ler antes de
 # o menu rolar a tela.

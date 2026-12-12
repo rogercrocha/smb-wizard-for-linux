@@ -205,8 +205,9 @@ example — where services started at boot expect the share to already be there.
 
 | Mode | Unit written | What happens at boot |
 | --- | --- | --- |
-| **Do not wait** (default) | `nofail` + `WantedBy=multi-user.target`, `TimeoutSec=30` | Boot never waits; the mount comes up in the background. Same behaviour as previous versions. |
-| **Wait, but continue if it fails** (recommended) | `nofail` + `Before=`/`WantedBy=remote-fs.target`, timeout you choose | Boot waits for the mount attempt to finish, up to the timeout. If the server is down, boot carries on normally. |
+| **Guard** (recommended) | `nofail` + `WantedBy=multi-user.target`, `echo_interval=10`, plus the `smb-wizard-guard.timer` | Boot never waits. A timer retries every 30 s until the server answers, remounts the share if it gets stuck after the server reboots, and brings dependent services back. See [Guard mode](#guard-mode). |
+| **Do not wait** | `nofail` + `WantedBy=multi-user.target`, `TimeoutSec=30` | Boot never waits; the mount comes up in the background. Same behaviour as previous versions. |
+| **Wait, but continue if it fails** | `nofail` + `Before=`/`WantedBy=remote-fs.target`, timeout you choose | Boot waits for the mount attempt to finish, up to the timeout. If the server is down, boot carries on normally. |
 | **Wait and require success** | no `nofail` + `Before=`/`RequiredBy=remote-fs.target`, timeout you choose | Boot waits, and a failed mount fails `remote-fs.target`, so the system finishes booting in a `degraded` state. |
 
 For the two waiting modes the wizard also:
@@ -239,6 +240,46 @@ with a `RequiresMountsFor` drop-in for that path refuses to start. In both
 waiting modes that means the mount is down and Docker (or whatever depends on
 it) stays down until someone intervenes. Mode 3 additionally leaves the system
 `degraded`. That is what the option below is for.
+
+### Guard mode
+
+The guard is a small script, `/usr/local/sbin/smb-wizard-guard`, run by
+`smb-wizard-guard.timer` 20 s after boot and then every 30 s. It only touches
+`.mount` units that carry the line `# smb-wizard: guard` and are enabled. For
+each of them:
+
+- **Server down:** does nothing. If the share was mounted, the kernel CIFS
+  client reconnects by itself when the server is back.
+- **Not mounted, server answering on port 445:** starts the mount. A failed
+  attempt backs off per server (30 s, 60 s, 120 s), and the other shares of that
+  server wait for the next round, so a wrong password cannot trip the server's
+  auto-block for repeated failed logins.
+- **Mounted but not answering (`stat -f` times out) for two rounds in a row
+  while the server answers:** lazy-unmounts (`umount -l`, which never hangs) and
+  mounts again.
+- **Dependent services** (the `RequiresMountsFor` drop-ins, typically
+  `docker.service`): once every mount they depend on is back and answering, they
+  are started if they were down, or restarted if they were running, because a
+  container keeps the dead mount it was started with. This happens once per
+  round, not once per share.
+- **Hooks:** every executable in `/etc/smb-wizard/after-mount.d/` runs as root
+  after something was (re)mounted, with the mount points as arguments.
+- **Empty mount points are made immutable** (`chattr +i`), so while the share is
+  away nothing can write into the local directory by mistake. *Delete a mount*
+  removes the flag before `rmdir`.
+
+Boot never waits on the share, so SSH logins and user services come up right
+away. The guard logs to the journal: `journalctl -u smb-wizard-guard`.
+
+To switch every existing SMB mount to guard mode at once, without unmounting
+anything (the previous units are copied to `/etc/smb-wizard/backup/<date>/`):
+
+```bash
+sudo ./smb-wizard.sh --guard-all
+```
+
+`sudo ./smb-wizard.sh --install-guard` rewrites the guard script and units
+(useful after updating the wizard).
 
 ### Waiting for a slow server
 
@@ -279,12 +320,15 @@ boot — filesystem checks, RAID consistency verification — which can take sev
 times longer than a clean one. Size the deadline against that, not against a
 normal restart.
 
-Waiting that long is cheaper than it sounds: what the wait holds back is
-`remote-fs.target` and whatever is ordered after it (Docker, via the drop-in
-above). `sshd` does not order itself after `remote-fs.target`, so you normally
-keep SSH access to the machine while the wait is pending. Worth confirming on
-your own system — `systemctl show sshd -p After | tr ' ' '\n' | grep -c remote-fs`
-should print `0`.
+Waiting that long is more expensive than it looks. What the wait holds back is
+`remote-fs.target` and everything ordered after it, and on Debian, Raspberry Pi
+OS and most systemd distributions that includes `systemd-user-sessions.service`:
+until it finishes, `/run/nologin` keeps non-root users from logging in (SSH
+included), and user services started through lingering (`user@.service`) do not
+run. Check on your system with
+`systemctl show systemd-user-sessions -p After | tr ' ' '\n' | grep -c remote-fs`
+(`1` means it waits). That is why the waiting modes are no longer the
+recommendation: prefer [Guard mode](#guard-mode).
 
 The wait loop is also what makes a slow modem harmless. It retries through name
 resolution failures, so a hostname that does not resolve yet simply fails one
@@ -589,8 +633,9 @@ encontrar o compartilhamento montado.
 
 | Modo | Unidade gerada | O que acontece no boot |
 | --- | --- | --- |
-| **Não esperar** (padrão) | `nofail` + `WantedBy=multi-user.target`, `TimeoutSec=30` | O boot nunca espera; a montagem sobe em segundo plano. Mesmo comportamento das versões anteriores. |
-| **Esperar, mas seguir se falhar** (recomendado) | `nofail` + `Before=`/`WantedBy=remote-fs.target`, tempo que você escolher | O boot aguarda a tentativa de montagem terminar, até o tempo limite. Se o servidor estiver fora do ar, o boot segue normalmente. |
+| **Guardião** (recomendado) | `nofail` + `WantedBy=multi-user.target`, `echo_interval=10`, mais o `smb-wizard-guard.timer` | O boot nunca espera. Um timer tenta de novo a cada 30 s até o servidor responder, remonta o compartilhamento se ele travar depois de o servidor reiniciar e religa os serviços dependentes. Veja [Modo guardião](#modo-guardião). |
+| **Não esperar** | `nofail` + `WantedBy=multi-user.target`, `TimeoutSec=30` | O boot nunca espera; a montagem sobe em segundo plano. Mesmo comportamento das versões anteriores. |
+| **Esperar, mas seguir se falhar** | `nofail` + `Before=`/`WantedBy=remote-fs.target`, tempo que você escolher | O boot aguarda a tentativa de montagem terminar, até o tempo limite. Se o servidor estiver fora do ar, o boot segue normalmente. |
 | **Esperar e exigir sucesso** | sem `nofail` + `Before=`/`RequiredBy=remote-fs.target`, tempo que você escolher | O boot aguarda e, se a montagem falhar, o `remote-fs.target` falha junto: o sistema termina o boot em estado `degraded`. |
 
 Nos dois modos de espera o wizard também:
@@ -624,6 +669,49 @@ todo serviço com drop-in `RequiresMountsFor` para aquele caminho se recusa a
 iniciar. Nos dois modos de espera isso significa montagem fora do ar e Docker (ou
 o que quer que dependa dela) parado até alguém intervir. O modo 3 ainda deixa o
 sistema `degraded`. É exatamente para isso que serve a opção abaixo.
+
+### Modo guardião
+
+O guardião é um script pequeno, `/usr/local/sbin/smb-wizard-guard`, rodado pelo
+`smb-wizard-guard.timer` 20 s depois do boot e depois a cada 30 s. Ele só mexe
+em unidades `.mount` que têm a linha `# smb-wizard: guard` e estão habilitadas.
+Para cada uma:
+
+- **Servidor fora do ar:** não faz nada. Se o compartilhamento estava montado, o
+  cliente CIFS do kernel reconecta sozinho quando o servidor volta.
+- **Desmontado, servidor respondendo na porta 445:** monta. Uma tentativa que
+  falha espera mais a cada vez, por servidor (30 s, 60 s, 120 s), e os outros
+  compartilhamentos do mesmo servidor ficam para a rodada seguinte, para que uma
+  senha errada não dispare o bloqueio automático do servidor por logins
+  falhos.
+- **Montado mas sem responder (`stat -f` estoura o tempo) por duas rodadas
+  seguidas, com o servidor no ar:** desmonta com `umount -l` (que nunca trava) e
+  monta de novo.
+- **Serviços dependentes** (os drop-ins `RequiresMountsFor`, em geral o
+  `docker.service`): quando todas as montagens de que dependem voltaram e
+  respondem, são ligados se estavam parados, ou reiniciados se estavam rodando,
+  porque um contêiner fica preso à montagem morta com que foi iniciado. Isso
+  acontece uma vez por rodada, não uma vez por compartilhamento.
+- **Ganchos:** todo executável em `/etc/smb-wizard/after-mount.d/` roda como root
+  depois que algo foi (re)montado, com os pontos de montagem como argumentos.
+- **Pontos de montagem vazios ficam imutáveis** (`chattr +i`): com o
+  compartilhamento fora, nada grava na pasta local por engano. *Excluir uma
+  montagem* tira a marca antes do `rmdir`.
+
+O boot nunca espera o compartilhamento, então o login por SSH e os serviços de
+usuário sobem na hora. O guardião registra no journal:
+`journalctl -u smb-wizard-guard`.
+
+Para passar todas as montagens SMB existentes para o modo guardião de uma vez,
+sem desmontar nada (as unidades anteriores são copiadas para
+`/etc/smb-wizard/backup/<data>/`):
+
+```bash
+sudo ./smb-wizard.sh --guard-all
+```
+
+`sudo ./smb-wizard.sh --install-guard` regrava o script e as unidades do guardião
+(útil depois de atualizar o wizard).
 
 ### Aguardando um servidor lento
 
@@ -664,12 +752,15 @@ sistema de arquivos, verificação de consistência do RAID — que pode levar v
 vezes o tempo de um boot limpo. Dimensione o prazo por esse pior caso, não por um
 reinício normal.
 
-Esperar tudo isso custa menos do que parece: o que a espera segura é o
-`remote-fs.target` e o que vem ordenado depois dele (o Docker, via o drop-in
-acima). O `sshd` não se ordena depois do `remote-fs.target`, então você
-normalmente mantém acesso SSH à máquina enquanto a espera está pendente. Vale
-confirmar no seu sistema — `systemctl show sshd -p After | tr ' ' '\n' | grep -c remote-fs`
-deve imprimir `0`.
+Esperar tudo isso custa mais do que parece. O que a espera segura é o
+`remote-fs.target` e tudo o que vem ordenado depois dele, e no Debian, no
+Raspberry Pi OS e na maioria das distribuições com systemd isso inclui o
+`systemd-user-sessions.service`: enquanto ele não termina, o `/run/nologin`
+impede o login de usuários que não são root (inclusive por SSH), e os serviços de
+usuário iniciados por linger (`user@.service`) não sobem. Confira no seu sistema
+com `systemctl show systemd-user-sessions -p After | tr ' ' '\n' | grep -c remote-fs`
+(`1` quer dizer que ele espera). Por isso os modos de espera deixaram de ser a
+recomendação: prefira o [Modo guardião](#modo-guardião).
 
 O loop de espera também é o que torna um modem lento inofensivo. Ele retenta
 inclusive quando o nome não resolve, então um hostname ainda sem DNS apenas falha
