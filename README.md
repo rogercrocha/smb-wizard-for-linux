@@ -11,11 +11,15 @@ Gerenciador interativo de montagens SMB para Linux via unidades `.mount` do syst
 
 ## English
 
-Bilingual (English / Portuguese) interactive wizard to create, list, edit and delete SMB / CIFS mounts as systemd `.mount` units.
+Bilingual (English / Portuguese) wizard that connects folders from a NAS or another computer to a Linux machine, as systemd `.mount` units. It asks only what a non-technical person can answer and picks the recommended setup for the rest; every technical option is still there, under *Advanced*.
 
 ### Features
 
-- Prints three short recommendations on startup, and warns contextually when you mount by IP. In automatic mode it offers the server's resolvable name instead of its address. See [Addressing the server](#addressing-the-server).
+- A real wizard: finds the NAS on the network, checks the password, lets you tick the folders, asks who may open them and whether Docker uses them, and explains the plan in plain sentences before writing anything. See [Usage](#usage).
+- When it finds nothing, it investigates why and says it in plain words, with the steps for the brand it recognises (Synology, QNAP, WD My Cloud, TrueNAS, Unraid, OpenMediaVault, Asustor, TerraMaster, UGREEN, Buffalo, Netgear ReadyNAS, router USB storage, Windows, Mac). See [When the NAS is not found](#when-the-nas-is-not-found).
+- *Check and fix* finds folders that are stuck, connected the old way or open to every user, and fixes them with one confirmation.
+
+- Uses the server's name instead of its address whenever the name resolves, and explains in plain words what to reserve on the router when only an address is available. The manual flows under *Advanced* also print three short recommendations first. See [Addressing the server](#addressing-the-server).
 - Checks its dependencies on startup, says what each one is for, and offers to install whatever is missing with the system's own package manager. See [Dependency check](#dependency-check).
 - Detects the system language from `$LANG` and shows messages in Portuguese or English.
 - Detects immutable systems (read-only `/`, e.g. Bazzite, Silverblue, SteamOS) and suggests `/home/<user>/mnt` instead of `/mnt` as the default mount base.
@@ -31,9 +35,9 @@ Bilingual (English / Portuguese) interactive wizard to create, list, edit and de
 - NAS integration: your own scripts in `/etc/smb-wizard/after-mount.d/` run every time shares come back. See [NAS integration](#nas-integration).
 - Command line for whole-machine changes: `--guard-all`, `--owner`, `--remount`, `--install-guard`. See [Command line](#command-line).
 - Optionally waits for the server's SMB port to answer before mounting, so a NAS that boots slower than the client does not leave the mount failed. See [Waiting for a slow server](#waiting-for-a-slow-server).
-- Detects Docker on startup and says what it means either way. Automatic mode condenses the whole question into one: does a container use this mount through the host filesystem? See [Containers and the mount](#containers-and-the-mount).
+- Detects Docker and condenses the whole dependency question into one: does a container use these folders? See [Containers and the mount](#containers-and-the-mount).
 - Optionally makes other services (Docker, Home Assistant, …) start only after the share is mounted, via a `RequiresMountsFor` drop-in.
-- Edit existing mounts: change credentials, SMB protocol version, boot behaviour, permissions or dependent services. Changes that need a remount stop the dependent services first and start them again afterwards, so Docker is never left down.
+- Change a connected folder in plain terms (the NAS's password changed, who may open it, which programs need it, the NAS's address changed), or edit every technical option under *Advanced*. Changes that need a remount stop the dependent services first and start them again afterwards, so Docker is never left down.
 - Cleanup option that removes one or all mounts, with their units, credential files and empty mountpoint directories.
 
 ### Dependencies
@@ -91,7 +95,7 @@ deletes existing mounts — it just says so instead of failing later.
 
 ### Addressing the server
 
-Startup prints three recommendations — reserve the server's IP or mount by name,
+The manual flows under *Advanced* start by printing three recommendations — reserve the server's IP or mount by name,
 prefer share names without spaces or accents, and use a waiting boot mode when
 the server boots slower than this machine.
 
@@ -125,7 +129,7 @@ volume lines and need `\040` in `fstab`.
 Run the script directly from GitHub, no cloning needed:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.3.0/smb-wizard.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v2.0.0/smb-wizard.sh)
 ```
 
 `bash <(curl ...)` (process substitution) is used instead of `curl ... | bash` so the interactive prompts and the arrow-key menu still work — the pipe form would consume stdin and break input. If you prefer to review the source before running it, use the clone-based installation below.
@@ -145,17 +149,71 @@ chmod +x smb-wizard.sh
 ### Usage
 
 ```bash
-bash smb-wizard.sh
+sudo bash smb-wizard.sh
 ```
 
-The interactive menu offers:
+The home screen shows the state of your network folders in one line and asks
+what you want to do:
 
-1. List mounts — show all SMB mounts configured via the wizard
-2. Create a mount — prompts for server, share, mount point, credentials, SMB version and boot behaviour
-3. Discover and add (automatic) — scan the network, then mount several shares at once
-4. Delete a mount — remove one or all SMB mounts
-5. Edit a mount — change credentials, SMB version, boot behaviour, permissions or dependent services of an existing mount
-6. Exit
+1. **Connect folders from a NAS or another computer** — the wizard:
+   1. looks for NAS devices and computers on the network and shows each one by
+      name and brand;
+   2. asks for the NAS's user name and password and checks them right away,
+      saying in plain words whether the password, the server or the folder was
+      wrong;
+   3. lists the folders that login can see, to tick;
+   4. says where they will show up (`/mnt/<name>`, or your home folder on
+      immutable systems), and offers to move aside any local files already in
+      that place;
+   5. asks who may open the files (only you, another user, or everyone);
+   6. if Docker is installed, asks whether a container uses these folders;
+   7. explains the plan in sentences, with the technical details one key away,
+      and connects, showing how many items each folder has.
+
+   It always uses [guard mode](#guard-mode) and lets the client and the NAS
+   agree on the SMB version.
+2. **See my connected folders** — where each one shows up, whether it is
+   connected or waiting for the NAS, who may open it and which programs wait
+   for it.
+3. **Change a connected folder** — the NAS's password changed, who may open the
+   files, programs that need the folder, the NAS's address or name changed, or
+   the technical options.
+4. **Disconnect folders** — one or several; the files stay on the NAS.
+5. **Check and fix** — finds folders that are stuck or not connected while the
+   NAS is up, mounts done the old way (which hold up boot), mounts open to every
+   user, and stopped services that depend on them, then fixes everything with
+   one confirmation.
+6. **Advanced (manual mode)** — every technical option: list with technical
+   details, create a mount by hand (domain, SMB version, the four boot modes,
+   timeouts), discover and add with every option, edit, delete,
+   [NAS integration](#nas-integration) scripts, install or update the guard and
+   read its log, show the generated units and backups, and the equivalent
+   command-line options.
+
+### When the NAS is not found
+
+If the search finds nothing (or yours is not on the list), the wizard looks into
+why before saying anything. It checks whether this computer is on a network at
+all, probes the devices that answered during the search on the usual ports,
+reads what devices announce on the network (mDNS, when `avahi-browse` is
+installed) and tries to recognise each one's brand from that, from its admin
+page and from its network card's maker. Then it shows the likely cause first:
+
+- a NAS whose SMB service is off, with where to turn it on for that brand;
+- a NAS that refuses this computer: SMB off, auto block after wrong passwords,
+  or a firewall, with where the block list lives for that brand;
+- a device that only speaks SMB1;
+- a device that announces shared folders but cannot be reached;
+- a network larger than the part that was searched;
+- if nothing answered at all: the NAS is off or still starting, this computer is
+  on another network (guest Wi-Fi, another router, VPN), or the Wi-Fi keeps
+  devices apart; plus what to check on Windows and on a Mac.
+
+Then it offers to wait for the NAS (it searches every 10 seconds for up to 15
+minutes and carries on by itself), search again more slowly, type the name or
+address, or explain how to find the NAS's address for your brand. A typed
+address that fails gets the same treatment: unknown name (try `.local`), no
+answer, SMB off, or this computer refused.
 
 ### Command line
 
@@ -166,6 +224,7 @@ sudo ./smb-wizard.sh --guard-all                # every SMB mount in guard mode,
 sudo ./smb-wizard.sh --owner <user|all>         # who may use the files (applies on the next mount)
 sudo ./smb-wizard.sh --remount                  # remount all, stopping and restarting dependent services
 sudo ./smb-wizard.sh --install-guard            # install or update the guard
+sudo ./smb-wizard.sh --version
 sudo ./smb-wizard.sh --help
 ```
 
@@ -177,8 +236,9 @@ sudo ./smb-wizard.sh --guard-all --owner "$USER" --remount
 
 ### Automatic mode
 
-Instead of typing a server and one share at a time, option 3 works backwards
-from the network:
+*Advanced* → *Discover and add, with every option* is the technical version of
+the wizard. Instead of typing a server and one share at a time, it works
+backwards from the network:
 
 1. **Scan.** The local `/24` is probed on port 445. The probe is bash's own
    `/dev/tcp`, 48 addresses at a time, so no `nmap` or other scanner is needed;
@@ -451,7 +511,7 @@ one on `docker.service` puts every container on this machine behind it.
 
 ### Containers and the mount
 
-On startup the wizard reports whether a container runtime is installed:
+The manual flows under *Advanced* report whether a container runtime is installed:
 
 ```
 ==> Docker detected: docker.service
@@ -509,11 +569,15 @@ MIT — see `LICENSE`.
 
 ## Português
 
-Wizard interativo bilíngue (português / inglês) para criar, listar, editar e excluir montagens SMB / CIFS como unidades `.mount` do systemd.
+Assistente bilíngue (português / inglês) que conecta pastas de um NAS ou de outro computador a uma máquina Linux, como unidades `.mount` do systemd. Ele só pergunta o que uma pessoa leiga sabe responder e escolhe o recomendado para o resto; todas as opções técnicas continuam lá, no *Avançado*.
 
 ### Características
 
-- Mostra três recomendações curtas ao iniciar e avisa na hora quando você monta por IP. No modo automático, oferece o nome resolvível do servidor em vez do endereço. Veja [Endereçando o servidor](#endereçando-o-servidor).
+- Um assistente de verdade: acha o NAS na rede, confere a senha, deixa marcar as pastas, pergunta quem pode abri-las e se o Docker as usa, e explica o plano em frases antes de gravar qualquer coisa. Veja [Uso](#uso).
+- Quando não acha nada, investiga o motivo e explica em palavras simples, com o passo a passo da marca que reconhecer (Synology, QNAP, WD My Cloud, TrueNAS, Unraid, OpenMediaVault, Asustor, TerraMaster, UGREEN, Buffalo, Netgear ReadyNAS, HD na USB do roteador, Windows, Mac). Veja [Quando o NAS não aparece](#quando-o-nas-não-aparece).
+- *Verificar e consertar* acha pastas travadas, conectadas do jeito antigo ou abertas a todos os usuários, e conserta com uma confirmação só.
+
+- Usa o nome do servidor em vez do endereço sempre que o nome resolve, e explica em palavras simples o que reservar no roteador quando só há o endereço. Os fluxos manuais do *Avançado* também mostram antes três recomendações curtas. Veja [Endereçando o servidor](#endereçando-o-servidor).
 - Checa as dependências ao iniciar, diz para que serve cada uma e oferece instalar o que estiver faltando com o gerenciador de pacotes do próprio sistema. Veja [Checagem de dependências](#checagem-de-dependências).
 - Detecta o idioma do sistema via `$LANG` e mostra mensagens em português ou inglês.
 - Detecta sistemas imutáveis (`/` somente-leitura, ex: Bazzite, Silverblue, SteamOS) e sugere `/home/<usuário>/mnt` como base de montagem em vez de `/mnt`.
@@ -529,9 +593,9 @@ Wizard interativo bilíngue (português / inglês) para criar, listar, editar e 
 - Integração com NAS: seus próprios scripts em `/etc/smb-wizard/after-mount.d/` rodam toda vez que os compartilhamentos voltam. Veja [Integração com NAS](#integração-com-nas).
 - Linha de comando para mudanças na máquina toda: `--guard-all`, `--owner`, `--remount`, `--install-guard`. Veja [Linha de comando](#linha-de-comando).
 - Opcionalmente aguarda a porta SMB do servidor responder antes de montar, para que um NAS que liga mais devagar que o cliente não deixe a montagem falhada. Veja [Aguardando um servidor lento](#aguardando-um-servidor-lento).
-- Detecta o Docker ao iniciar e explica o que isso significa nos dois casos. O modo automático resume a questão numa pergunta só: algum contêiner usa esta montagem pelo filesystem do host? Veja [Contêineres e a montagem](#contêineres-e-a-montagem).
+- Detecta o Docker e resume a questão das dependências numa pergunta só: algum contêiner usa essas pastas? Veja [Contêineres e a montagem](#contêineres-e-a-montagem).
 - Opcionalmente faz outros serviços (Docker, Home Assistant, …) iniciarem só depois que o compartilhamento estiver montado, via drop-in `RequiresMountsFor`.
-- Edição de montagens existentes: trocar credenciais, versão do protocolo SMB, comportamento no boot, permissões ou serviços dependentes. O que exige remontar para antes os serviços dependentes e os religa depois, então o Docker nunca fica parado.
+- Mudar uma pasta conectada em termos simples (a senha do NAS mudou, quem pode abrir, quais programas precisam dela, o NAS mudou de endereço), ou editar todas as opções técnicas no *Avançado*. O que exige remontar para antes os serviços dependentes e os religa depois, então o Docker nunca fica parado.
 - Limpeza removendo uma ou todas as montagens, com suas unidades, arquivos de credencial e diretórios vazios.
 
 ### Dependências
@@ -589,7 +653,7 @@ e exclui montagens existentes — ele apenas avisa, em vez de falhar mais adiant
 
 ### Endereçando o servidor
 
-Ao iniciar, o wizard mostra três recomendações — reserve o IP do servidor ou
+Os fluxos manuais do *Avançado* começam mostrando três recomendações — reserve o IP do servidor ou
 monte por nome, prefira nomes de compartilhamento sem espaços e sem acentos, e
 use um modo de boot com espera quando o servidor liga mais devagar que esta
 máquina.
@@ -624,7 +688,7 @@ do `docker-compose` e exigem `\040` no `fstab`.
 Rodar o script direto do GitHub, sem clonar:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.3.0/smb-wizard.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v2.0.0/smb-wizard.sh)
 ```
 
 Usamos `bash <(curl ...)` (process substitution) em vez de `curl ... | bash` para que os prompts interativos e o menu de setas continuem funcionando — a forma com pipe ocuparia o stdin e quebraria a entrada do usuário. Se preferir revisar o código antes de rodar, use a instalação por clone abaixo.
@@ -644,17 +708,71 @@ chmod +x smb-wizard.sh
 ### Uso
 
 ```bash
-bash smb-wizard.sh
+sudo bash smb-wizard.sh
 ```
 
-O menu interativo oferece:
+A tela inicial mostra numa linha a situação das suas pastas da rede e pergunta o
+que você quer fazer:
 
-1. Listar montagens — mostra todas as montagens SMB configuradas pelo wizard
-2. Criar uma montagem — solicita servidor, compartilhamento, ponto de montagem, credenciais, versão SMB e comportamento no boot
-3. Descobrir e adicionar (automático) — varre a rede e monta vários compartilhamentos de uma vez
-4. Excluir uma montagem — remove uma ou todas as montagens SMB
-5. Editar uma montagem — troca credenciais, versão SMB, comportamento no boot, permissões ou serviços dependentes de uma montagem existente
-6. Sair
+1. **Conectar pastas do NAS ou de outro computador** — o assistente:
+   1. procura NAS e computadores na rede e mostra cada um pelo nome e pela
+      marca;
+   2. pede o usuário e a senha do NAS e confere na hora, dizendo em palavras
+      simples se o erro foi a senha, o servidor ou a pasta;
+   3. lista as pastas que esse login enxerga, para marcar;
+   4. diz onde elas vão aparecer (`/mnt/<nome>`, ou a pasta pessoal em sistemas
+      imutáveis) e oferece guardar à parte os arquivos locais que já estiverem
+      nesse lugar;
+   5. pergunta quem pode abrir os arquivos (só você, outro usuário ou todos);
+   6. se o Docker estiver instalado, pergunta se algum contêiner usa essas
+      pastas;
+   7. explica o plano em frases, com os detalhes técnicos a uma tecla, e
+      conecta, mostrando quantos itens cada pasta tem.
+
+   Ele sempre usa o [modo guardião](#modo-guardião) e deixa o cliente e o NAS
+   combinarem a versão do SMB.
+2. **Ver minhas pastas conectadas** — onde cada uma aparece, se está conectada
+   ou esperando o NAS, quem pode abrir e quais programas esperam por ela.
+3. **Mudar uma pasta conectada** — a senha do NAS mudou, quem pode abrir os
+   arquivos, programas que precisam da pasta, o NAS mudou de endereço ou de
+   nome, ou as opções técnicas.
+4. **Desconectar pastas** — uma ou várias; os arquivos continuam no NAS.
+5. **Verificar e consertar** — acha pastas travadas ou desconectadas com o NAS
+   no ar, montagens do jeito antigo (que seguram o boot), montagens abertas a
+   todos os usuários e serviços dependentes parados, e conserta tudo com uma
+   confirmação só.
+6. **Avançado (modo manual)** — todas as opções técnicas: listagem com
+   detalhes técnicos, criar uma montagem à mão (domínio, versão SMB, os quatro
+   modos de boot, prazos), descobrir e adicionar com todas as opções, editar,
+   excluir, scripts da [integração com NAS](#integração-com-nas), instalar ou
+   atualizar o guardião e ler o registro dele, ver as unidades geradas e as
+   cópias de segurança, e os comandos de linha equivalentes.
+
+### Quando o NAS não aparece
+
+Se a busca não acha nada (ou o seu não está na lista), o assistente investiga o
+motivo antes de dizer qualquer coisa. Confere se este computador está numa rede,
+sonda nas portas de costume os aparelhos que responderam durante a busca, lê o
+que os aparelhos anunciam na rede (mDNS, quando o `avahi-browse` está instalado)
+e tenta reconhecer a marca de cada um por isso, pela página do painel e pelo
+fabricante da placa de rede. Depois mostra primeiro a causa provável:
+
+- um NAS com o serviço SMB desligado, com onde ligá-lo naquela marca;
+- um NAS que recusa este computador: SMB desligado, bloqueio automático depois
+  de senhas erradas, ou firewall, com onde fica a lista de bloqueio naquela
+  marca;
+- um aparelho que só fala SMB1;
+- um aparelho que anuncia pastas compartilhadas mas não responde;
+- uma rede maior que o trecho procurado;
+- se nada respondeu: o NAS está desligado ou ainda ligando, este computador
+  está em outra rede (Wi-Fi de visitantes, outro roteador, VPN), ou o Wi-Fi
+  isola os aparelhos; e o que conferir no Windows e no Mac.
+
+Em seguida oferece esperar o NAS (procura a cada 10 segundos por até 15 minutos
+e segue sozinho), procurar de novo com mais tempo, digitar o nome ou o endereço,
+ou explicar como descobrir o endereço do NAS na sua marca. Um endereço digitado
+que falha recebe o mesmo tratamento: nome desconhecido (tente `.local`), sem
+resposta, SMB desligado, ou este computador recusado.
 
 ### Linha de comando
 
@@ -665,6 +783,7 @@ sudo ./smb-wizard.sh --guard-all                # todas no modo guardião, sem d
 sudo ./smb-wizard.sh --owner <usuario|todos>    # quem pode usar os arquivos (vale na próxima montagem)
 sudo ./smb-wizard.sh --remount                  # remonta todas, parando e religando os dependentes
 sudo ./smb-wizard.sh --install-guard            # instala ou atualiza o guardião
+sudo ./smb-wizard.sh --version
 sudo ./smb-wizard.sh --help
 ```
 
@@ -676,8 +795,9 @@ sudo ./smb-wizard.sh --guard-all --owner "$USER" --remount
 
 ### Modo automático
 
-Em vez de digitar um servidor e um compartilhamento por vez, a opção 3 parte da
-rede:
+*Avançado* → *Descobrir e adicionar, com todas as opções* é a versão técnica do
+assistente. Em vez de digitar um servidor e um compartilhamento por vez, ela
+parte da rede:
 
 1. **Varredura.** A `/24` local é sondada na porta 445. A sondagem usa o
    `/dev/tcp` do próprio bash, 48 endereços por vez, então não precisa de `nmap`
@@ -961,7 +1081,7 @@ dela.
 
 ### Contêineres e a montagem
 
-Ao iniciar, o wizard informa se há um runtime de contêiner instalado:
+Os fluxos manuais do *Avançado* informam se há um runtime de contêiner instalado:
 
 ```
 ==> Docker detectado: docker.service

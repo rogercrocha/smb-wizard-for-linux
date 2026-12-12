@@ -2176,7 +2176,11 @@ provisionar_montagem() {
     sudo systemctl status "${unit_name}.mount" --no-pager || true
     echo
     local rollback=""
-    read -rp "$(msg rollback_q)" rollback
+    if [[ -n "${PROV_AUTO_ROLLBACK:-}" ]]; then
+      rollback=y
+    else
+      read -rp "$(msg rollback_q)" rollback
+    fi
     rollback="${rollback:-y}"
     if [[ "$rollback" == "y" || "$rollback" == "Y" ]]; then
       msg rollback_doing; echo
@@ -2794,6 +2798,15 @@ excluir_montagem() {
   CONFIRM="${CONFIRM:-n}"
   [[ "$CONFIRM" == "y" || "$CONFIRM" == "Y" ]] || { msg aborted; echo; return; }
 
+  remover_selecionadas
+}
+
+# remover_selecionadas: apaga o que está em SELECTED_UNITS, SELECTED_WHERES e
+# SELECTED_CREDS. Quem chama já confirmou.
+# remover_selecionadas: deletes what is in SELECTED_UNITS, SELECTED_WHERES and
+# SELECTED_CREDS. The caller has already confirmed.
+remover_selecionadas() {
+  local mountpoint unit_file cred_file UNIT_NAME
   echo
   msg unmounting; echo
   for mountpoint in "${SELECTED_WHERES[@]}"; do
@@ -2860,7 +2873,13 @@ excluir_montagem() {
 # ║  5. EDITAR MONTAGEM                                          ║
 # ╚══════════════════════════════════════════════════════════════╝
 
+# editar_montagem [unit_file] [campo]
+# Sem argumentos, pergunta a montagem e o campo. O assistente passa a montagem
+# já escolhida (e às vezes o campo) e pula essas perguntas.
+# With no arguments it asks for the mount and the field. The wizard passes the
+# mount it already picked (and sometimes the field) and skips those questions.
 editar_montagem() {
+  local PRE_UNIT="${1:-}" PRE_FIELD="${2:-}"
   coletar_montagens
 
   if [[ ${#UNIT_FILES[@]} -eq 0 ]]; then
@@ -2868,6 +2887,15 @@ editar_montagem() {
     msg no_mounts; echo
     return
   fi
+
+  if [[ -n "$PRE_UNIT" ]]; then
+    local k
+    SELECTED_INDEX=0
+    for k in "${!UNIT_FILES[@]}"; do
+      [[ "${UNIT_FILES[$k]}" == "$PRE_UNIT" ]] && SELECTED_INDEX=$((k + 1))
+    done
+    (( SELECTED_INDEX > 0 )) || { msg invalid_opt; echo; return; }
+  else
 
   echo
   msg mounts_avail; echo
@@ -2897,6 +2925,7 @@ editar_montagem() {
     msg cancelled; echo
     return
   fi
+  fi
 
   if (( SELECTED_INDEX < 1 || SELECTED_INDEX > n )); then
     msg invalid_opt; echo
@@ -2909,17 +2938,21 @@ editar_montagem() {
   TARGET_CRED="${CREDS[$IDX]}"
   UNIT_NAME="$(basename "$TARGET_UNIT")"
 
-  echo
-  msg edit_what; echo
-  menu_select \
-    "$(msg edit_opt_creds)" \
-    "$(msg edit_opt_smbver)" \
-    "$(msg edit_opt_boot)" \
-    "$(msg edit_opt_deps)" \
-    "$(msg edit_opt_perm)" \
-    "$(msg cancel)"
-
-  local FIELD="$SELECTED_INDEX"
+  local FIELD
+  if [[ -n "$PRE_FIELD" ]]; then
+    FIELD="$PRE_FIELD"
+  else
+    echo
+    msg edit_what; echo
+    menu_select \
+      "$(msg edit_opt_creds)" \
+      "$(msg edit_opt_smbver)" \
+      "$(msg edit_opt_boot)" \
+      "$(msg edit_opt_deps)" \
+      "$(msg edit_opt_perm)" \
+      "$(msg cancel)"
+    FIELD="$SELECTED_INDEX"
+  fi
   if (( FIELD == 0 || FIELD == 6 )); then
     msg cancelled; echo
     return
@@ -3190,6 +3223,1317 @@ aplicar_dono_todas() {
   sudo systemctl daemon-reload
 }
 
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  ASSISTENTE / WIZARD                                         ║
+# ╚══════════════════════════════════════════════════════════════╝
+#
+# O caminho principal só pergunta o que uma pessoa leiga sabe responder (qual
+# NAS, usuário e senha, quais pastas, quem pode abrir, se o Docker usa) e
+# decide o resto pelo recomendado: modo guardião, versão SMB negociada, pasta
+# em $MOUNT_BASE. Tudo o que é técnico fica no menu Avançado.
+# The main path only asks what a non-technical person can answer (which NAS,
+# user and password, which folders, who may open them, whether Docker uses
+# them) and settles the rest on the recommended choice: guard mode, negotiated
+# SMB version, folder under $MOUNT_BASE. Everything technical lives under
+# Advanced.
+
+# t <pt> <en> -> texto no idioma da interface, sem quebra de linha
+t() { if [[ "$LANG_CODE" == "pt" ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+# say <pt> <en> -> uma linha
+say() { t "$1" "$2"; echo; }
+
+# sim_nao <pt> <en> [s|n] -> 0 = sim
+sim_nao() {
+  local padrao="${3:-n}" r="" dica
+  if [[ "$padrao" == "s" ]]; then dica="$(t '[S/n]' '[Y/n]')"; else dica="$(t '[s/N]' '[y/N]')"; fi
+  read -rp "$(t "$1" "$2") $dica " r || true
+  r="${r:-$padrao}"
+  [[ "$r" =~ ^[sSyY] ]]
+}
+
+servidor_de() { local w="${1#//}"; echo "${w%%/*}"; }
+share_de()    { local w="${1#//}"; echo "${w#*/}"; }
+
+# porta_aberta <host> <porta> [segundos]
+porta_aberta() { timeout "${3:-2}" bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+
+# sondar_porta <ip> <porta> <segundos> -> aberta | recusada | silencio
+# Recusada na hora = nada escuta ali; silêncio = filtrado, bloqueado ou desligado.
+# Refused at once = nothing listens there; silence = filtered, blocked or off.
+sondar_porta() {
+  local out rc=0
+  out="$(LC_ALL=C timeout "$3" bash -c "exec 3<>/dev/tcp/$1/$2" 2>&1)" || rc=$?
+  if (( rc == 0 )); then echo aberta
+  elif [[ "$out" == *refused* ]]; then echo recusada
+  else echo silencio
+  fi
+}
+
+# ── Estado das pastas / folder state ─────────────────────────────────────────
+
+# estado_pasta <unit_file> <where> <what> -> ESTADO, ESTADO_TXT
+estado_pasta() {
+  local f="$1" where="$2" what="$3" unit srv
+  unit="$(basename "$f")"
+  srv="$(servidor_de "$what")"
+  if findmnt -rn --mountpoint "$where" &>/dev/null; then
+    if timeout -s KILL 3 stat -f -- "$where" &>/dev/null; then ESTADO=ok; else ESTADO=travada; fi
+  elif ! systemctl is-enabled -q "$unit" 2>/dev/null; then
+    ESTADO=desligada
+  elif porta_aberta "$srv" 445 2; then
+    ESTADO=falhou
+  else
+    ESTADO=esperando
+  fi
+  case "$ESTADO" in
+    ok)        ESTADO_TXT="$(t 'conectada' 'connected')" ;;
+    travada)   ESTADO_TXT="$(t 'não responde (o NAS pode ter reiniciado)' 'not responding (the NAS may have rebooted)')" ;;
+    desligada) ESTADO_TXT="$(t 'desligada' 'turned off')" ;;
+    falhou)    ESTADO_TXT="$(t 'não conectou, mas o NAS está no ar' 'not connected, but the NAS is up')" ;;
+    esperando) ESTADO_TXT="$(t 'esperando o NAS ligar' 'waiting for the NAS')" ;;
+  esac
+}
+
+# quem_abre <options> -> frase curta
+quem_abre() {
+  local opts="$1" uid
+  if [[ ",$opts," == *,noperm,* ]]; then
+    t 'todos os usuários e programas' 'every user and program'
+    return
+  fi
+  uid="$(grep -oE '(^|,)uid=[0-9]+' <<< "$opts" | grep -oE '[0-9]+' || true)"
+  if [[ -n "$uid" ]]; then
+    printf '%s %s' "$(t 'só' 'only')" "$(id -nu "$uid" 2>/dev/null || echo "uid $uid")"
+  else
+    t 'só o administrador (root)' 'only the administrator (root)'
+  fi
+}
+
+# rotulo_pasta <i> -> "Fotos (nas) em /mnt/fotos"
+rotulo_pasta() {
+  local i="$1"
+  printf '%s (%s) %s %s' "$(share_de "${WHATS[$i]}")" "$(servidor_de "${WHATS[$i]}")" \
+    "$(t 'em' 'at')" "${WHERES[$i]}"
+}
+
+# linha_estado -> "3 pastas conectadas, 1 esperando o NAS"
+linha_estado() {
+  coletar_montagens
+  local n=${#UNIT_FILES[@]} i ok=0 esp=0 prob=0
+  if (( n == 0 )); then
+    say "Nenhuma pasta da rede conectada ainda." "No network folder connected yet."
+    return
+  fi
+  for i in "${!UNIT_FILES[@]}"; do
+    estado_pasta "${UNIT_FILES[$i]}" "${WHERES[$i]}" "${WHATS[$i]}"
+    case "$ESTADO" in
+      ok) ok=$((ok + 1)) ;;
+      esperando) esp=$((esp + 1)) ;;
+      *) prob=$((prob + 1)) ;;
+    esac
+  done
+  local partes=()
+  (( ok > 0 ))   && partes+=("$ok $(t 'conectada(s)' 'connected')")
+  (( esp > 0 ))  && partes+=("$esp $(t 'esperando o NAS' 'waiting for the NAS')")
+  (( prob > 0 )) && partes+=("$prob $(t 'com problema' 'with a problem')")
+  local junto="" pt
+  for pt in "${partes[@]}"; do junto="${junto:+$junto, }$pt"; done
+  printf '%s %s\n' "$(t 'Pastas da rede:' 'Network folders:')" "$junto"
+  (( prob > 0 )) && say "  Use \"Verificar e consertar\"." "  Use \"Check and fix\"."
+  return 0
+}
+
+ver_pastas() {
+  coletar_montagens
+  echo
+  if (( ${#UNIT_FILES[@]} == 0 )); then
+    say "Nenhuma pasta da rede conectada ainda." "No network folder connected yet."
+    return
+  fi
+  local i opts deps
+  for i in "${!UNIT_FILES[@]}"; do
+    estado_pasta "${UNIT_FILES[$i]}" "${WHERES[$i]}" "${WHATS[$i]}"
+    opts="$(grep -m1 '^Options=' "${UNIT_FILES[$i]}" | cut -d= -f2-)"
+    deps="$(listar_dependencias "$(basename "${UNIT_FILES[$i]}" .mount)")"
+    echo "  $(share_de "${WHATS[$i]}"), $(t 'do' 'from') $(servidor_de "${WHATS[$i]}")"
+    printf '      %-24s %s\n' "$(t 'aparece em:' 'shows up at:')" "${WHERES[$i]}"
+    printf '      %-24s %s\n' "$(t 'situação:' 'status:')" "$ESTADO_TXT"
+    printf '      %-24s %s\n' "$(t 'quem pode abrir:' 'who may open it:')" "$(quem_abre "$opts")"
+    [[ -n "$deps" ]] && printf '      %-24s %s\n' "$(t 'programas que esperam:' 'programs that wait:')" "$deps"
+    if (( $(unit_boot_mode "${UNIT_FILES[$i]}") != 4 )); then
+      echo "      $(t 'aviso: conectada do jeito antigo, que pode segurar o boot' 'note: connected the old way, which can hold up boot')"
+    fi
+    echo
+  done
+}
+
+# escolher_pasta <titulo pt> <titulo en> -> PASTA_IDX (-1 = voltar)
+escolher_pasta() {
+  coletar_montagens
+  PASTA_IDX=-1
+  echo
+  if (( ${#UNIT_FILES[@]} == 0 )); then
+    say "Nenhuma pasta da rede conectada ainda." "No network folder connected yet."
+    return
+  fi
+  say "$1" "$2"
+  local labels=() i
+  for i in "${!UNIT_FILES[@]}"; do labels+=("$(rotulo_pasta "$i")"); done
+  labels+=("$(t 'Voltar' 'Back')")
+  menu_select "${labels[@]}"
+  (( SELECTED_INDEX >= 1 && SELECTED_INDEX <= ${#UNIT_FILES[@]} )) && PASTA_IDX=$((SELECTED_INDEX - 1))
+  return 0
+}
+
+# ── Marcas / brands ──────────────────────────────────────────────────────────
+#
+# Descobre a marca pelo que o aparelho anuncia (mDNS), pela página do painel e
+# pelo fabricante da placa de rede. As instruções ficam em marca_info.
+# Finds the brand from what the device announces (mDNS), from its admin page
+# and from the network card's maker. The instructions live in marca_info.
+
+MARCAS=(synology qnap wd truenas unraid omv asustor terramaster ugreen buffalo netgear asus tplink fritzbox windows mac)
+PORTAS_PAINEL=(80 443 5000 5001 8000 8001 8080 8181 5443 9999 9443)
+MDNS_CACHE=""
+MDNS_LIDO=0
+
+coletar_mdns() {
+  (( MDNS_LIDO == 1 )) && return 0
+  MDNS_LIDO=1
+  command -v avahi-browse &>/dev/null || return 0
+  # -k: tipos de serviço crus (_smb._tcp), sem tradução para nomes legíveis.
+  # -k: raw service types (_smb._tcp), not translated into readable names.
+  MDNS_CACHE="$(timeout 6 avahi-browse -aprtk 2>/dev/null | grep -a '^=' || true)"
+}
+
+# mdns_texto <texto com \DDD> -> texto (o avahi escapa bytes em decimal)
+# mdns_texto <text with \DDD> -> text (avahi escapes bytes in decimal)
+mdns_texto() {
+  local s="$1" o=""
+  while [[ "$s" =~ ^([^\\]*)\\([0-9]{3})(.*)$ ]]; do
+    o="$o${BASH_REMATCH[1]}$(printf "\\$(printf '%03o' "$((10#${BASH_REMATCH[2]}))")")"
+    s="${BASH_REMATCH[3]}"
+  done
+  printf '%s' "$o$s"
+}
+
+# marca_por_texto <texto> -> chave da marca ou vazio
+marca_por_texto() {
+  local s="${1,,}"
+  case "$s" in
+    *synology*|*diskstation*|*rackstation*)        echo synology ;;
+    *qnap*|*"qts "*|*quts*)                         echo qnap ;;
+    *"my cloud"*|*mycloud*|*"western digital"*) echo wd ;;
+    *truenas*|*freenas*|*ixsystems*)                echo truenas ;;
+    *unraid*)                                       echo unraid ;;
+    *openmediavault*)                               echo omv ;;
+    *asustor*)                                      echo asustor ;;
+    *terramaster*)                                  echo terramaster ;;
+    *ugreen*|*ugos*)                                echo ugreen ;;
+    *buffalo*|*terastation*|*linkstation*)          echo buffalo ;;
+    *readynas*)                                     echo netgear ;;
+    *fritz*)                                        echo fritzbox ;;
+    *asuswrt*|*"asus router"*|*rt-ax*|*rt-ac*|*gt-ax*|*zenwifi*) echo asus ;;
+    *tp-link*|*tplink*|*archer*|*deco*)             echo tplink ;;
+    *)
+      # NAS com Samba se anunciam com modelos de Mac de servidor (Xserve,
+      # MacPro7,1, MacSamba); só os modelos de Mac de pessoa contam.
+      # Samba-based NAS devices announce server Mac models (Xserve, MacPro7,1,
+      # MacSamba); only personal Mac models count.
+      if [[ "$s" =~ model=(macbook|imac|macmini|mac[0-9]+,) ]]; then echo mac; else echo ""; fi ;;
+  esac
+}
+
+# marca_por_mac <mac> -> chave ou vazio (só prefixos conferidos)
+marca_por_mac() {
+  local m="${1,,}"
+  case "${m:0:8}" in
+    00:11:32)          echo synology ;;
+    00:08:9b|24:5e:be) echo qnap ;;
+    00:90:a9)          echo wd ;;
+    *)                 echo "" ;;
+  esac
+}
+
+mac_de() { ip -4 neigh show "$1" 2>/dev/null | awk '/lladdr/ {print $3; exit}'; }
+
+# identificar_marca <ip> [portas abertas] [sondado] -> MARCA
+# Com "sondado", a lista de portas abertas já é a verdade e nada é sondado de novo.
+# With "sondado", the open-port list is final and nothing is probed again.
+identificar_marca() {
+  local ip="$1" abertas="${2:-}" sondado="${3:-}" p txt=""
+  MARCA=""
+  coletar_mdns
+  if [[ -n "$MDNS_CACHE" ]]; then
+    MARCA="$(marca_por_texto "$(grep -F ";$ip;" <<< "$MDNS_CACHE" | tr '\n' ' ')")"
+    [[ -n "$MARCA" ]] && return 0
+  fi
+  MARCA="$(marca_por_mac "$(mac_de "$ip")")"
+  [[ -n "$MARCA" ]] && return 0
+  if command -v curl &>/dev/null; then
+    # Assinaturas mais firmes primeiro: a API pública do DSM e o authLogin do QNAP.
+    # Firmer signatures first: DSM's public API and QNAP's authLogin.
+    for p in 5000 5001 80 443 8080; do
+      if [[ -n "$abertas" || -n "$sondado" ]]; then
+        [[ " $abertas " == *" $p "* ]] || continue
+      else
+        porta_aberta "$ip" "$p" 1 || continue
+      fi
+      local esq=http; case "$p" in 443|5001) esq=https ;; esac
+      txt="$(curl -sk -m 3 "$esq://$ip:$p/webapi/query.cgi?api=SYNO.API.Info&version=1&method=query&query=SYNO.API.Auth" 2>/dev/null | head -c 2000 || true)"
+      [[ "$txt" == *'"success":true'* && "$txt" == *SYNO.API.Auth* ]] && { MARCA=synology; return 0; }
+      txt="$(curl -sk -m 3 "$esq://$ip:$p/cgi-bin/authLogin.cgi" 2>/dev/null | head -c 4000 || true)"
+      [[ "$txt" == *QDocRoot* ]] && { MARCA=qnap; return 0; }
+    done
+    for p in "${PORTAS_PAINEL[@]}"; do
+      if [[ -n "$abertas" || -n "$sondado" ]]; then
+        [[ " $abertas " == *" $p "* ]] || continue
+      else
+        porta_aberta "$ip" "$p" 1 || continue
+      fi
+      case "$p" in 443|5001|8001|5443|9443) txt="$(curl -sk -m 3 -D - "https://$ip:$p/" 2>/dev/null | head -c 30000 || true)" ;;
+        *) txt="$(curl -s -m 3 -L --max-redirs 2 -D - "http://$ip:$p/" 2>/dev/null | head -c 30000 || true)" ;;
+      esac
+      MARCA="$(marca_por_texto "$txt")"
+      [[ -n "$MARCA" ]] && return 0
+    done
+  fi
+  # Porta 135 (RPC) com 139/445 é a cara de um Windows.
+  # Port 135 (RPC) alongside 139/445 is what a Windows PC looks like.
+  if [[ " $abertas " == *" 135 "* ]]; then MARCA=windows; fi
+  return 0
+}
+
+# marca_info <marca> <nome|tipo|smb|bloqueio|achar> -> texto no idioma da interface
+# Tabela única: quando um fabricante mudar um menu, é só aqui. Caminhos
+# conferidos na documentação oficial de cada fabricante em 12/12/2026; onde o
+# painel não tem português, os nomes ficam como aparecem nele.
+# Single table: when a vendor moves a menu, this is the only place to touch.
+# Paths checked against each vendor's official documentation on 2026-12-12;
+# where the admin page has no Portuguese, labels stay as they appear in it.
+marca_info() {
+  local m="$1" c="$2"
+  case "$m:$c" in
+    synology:nome) echo "Synology" ;;
+    synology:tipo) echo nas ;;
+    synology:smb)  t "Painel de controle > Serviços de arquivos > SMB > Habilitar serviço SMB" \
+                     "Control Panel > File Services > SMB > Enable SMB service" ;;
+    synology:bloqueio) t "Painel de controle > Segurança > Proteção > Bloqueio Automático > Lista de bloqueio/permissão, e Painel de controle > Segurança > Firewall. Na rede local o Synology só bloqueia por essa lista ou pelo firewall." \
+                         "Control Panel > Security > Protection > Auto Block > Allow/Block List, and Control Panel > Security > Firewall. On the local network a Synology only blocks through that list or the firewall." ;;
+    synology:achar) t "Synology Assistant (programa para computador) ou find.synology.com" \
+                      "Synology Assistant (desktop app) or find.synology.com" ;;
+
+    qnap:nome) echo "QNAP" ;;
+    qnap:tipo) echo nas ;;
+    qnap:smb)  t "Control Panel > Network & File Services > Win/Mac/NFS/WebDAV > Microsoft Networking > \"Enable file service for Microsoft networking\"" \
+                 "Control Panel > Network & File Services > Win/Mac/NFS/WebDAV > Microsoft Networking > \"Enable file service for Microsoft networking\"" ;;
+    qnap:bloqueio) t "Control Panel > System > Security: IP Access Protection (só vale para o SMB se ele estiver marcado) e Allow/Deny List. Com o QuFirewall instalado, o bloqueio fica nele." \
+                     "Control Panel > System > Security: IP Access Protection (covers SMB only if ticked) and Allow/Deny List. With QuFirewall installed, blocking lives there." ;;
+    qnap:achar) t "Qfinder Pro (programa para computador)" "Qfinder Pro (desktop app)" ;;
+
+    wd:nome) echo "WD My Cloud" ;;
+    wd:tipo) echo nas ;;
+    wd:smb)  t "Configurações > Rede > Serviços do Windows > Protocolo SMB" \
+               "Settings > Network > Windows Services > SMB Protocol" ;;
+    wd:achar) t "Tente http://wdmycloud.local, ou a lista de aparelhos do roteador" \
+                "Try http://wdmycloud.local, or the router's device list" ;;
+
+    truenas:nome) echo "TrueNAS" ;;
+    truenas:tipo) echo nas ;;
+    truenas:smb)  t "System > Services > SMB: ligue e marque Start Automatically. A pasta precisa existir em Shares > Windows (SMB) Shares, e o usuário precisa da opção Samba Authentication ligada." \
+                    "System > Services > SMB: turn it on and tick Start Automatically. The folder must exist under Shares > Windows (SMB) Shares, and the user needs Samba Authentication turned on." ;;
+    truenas:bloqueio) t "O TrueNAS não tem bloqueio automático; confira Hosts Allow e Hosts Deny na pasta (Shares > Windows (SMB) Shares > Edit)." \
+                        "TrueNAS has no auto block; check Hosts Allow and Hosts Deny on the share (Shares > Windows (SMB) Shares > Edit)." ;;
+    truenas:achar) t "O endereço aparece na tela do console do próprio aparelho (\"The web user interface is at\"), ou tente truenas.local" \
+                     "The address is on the device's own console screen (\"The web user interface is at\"), or try truenas.local" ;;
+
+    unraid:nome) echo "Unraid" ;;
+    unraid:tipo) echo nas ;;
+    unraid:smb)  t "Settings > SMB > Enable SMB: Yes (com o array parado); em cada pasta, ligue SMB export." \
+                   "Settings > SMB > Enable SMB: Yes (with the array stopped); on each share, turn SMB export on." ;;
+    unraid:achar) t "Tente http://tower.local (nome padrão)" "Try http://tower.local (default name)" ;;
+
+    omv:nome) echo "OpenMediaVault" ;;
+    omv:tipo) echo nas ;;
+    omv:smb)  t "Services > SMB/CIFS > Settings > Enabled (vem desligado); as pastas ficam em Services > SMB/CIFS > Shares." \
+                "Services > SMB/CIFS > Settings > Enabled (off by default); shares live under Services > SMB/CIFS > Shares." ;;
+    omv:bloqueio) t "O OpenMediaVault não tem bloqueio automático; confira Hosts allow e Hosts deny na pasta compartilhada." \
+                    "OpenMediaVault has no auto block; check Hosts allow and Hosts deny on the share." ;;
+    omv:achar) t "O endereço aparece na tela de login do console do próprio aparelho" \
+                 "The address is shown on the device's own console login screen" ;;
+
+    asustor:nome) echo "Asustor" ;;
+    asustor:tipo) echo nas ;;
+    asustor:smb)  t "Serviços > SMB" "Services > SMB" ;;
+    asustor:bloqueio) t "ADM Defender > Proteção Inteligente > Lista negra automática (ADM 5); a lista confiável tem prioridade sobre ela." \
+                        "ADM Defender > Intelligent Protection > Automatic Blacklist (ADM 5); the Trusted List takes priority over it." ;;
+    asustor:achar) t "ASUSTOR Control Center (programa para computador)" "ASUSTOR Control Center (desktop app)" ;;
+
+    terramaster:nome) echo "TerraMaster" ;;
+    terramaster:tipo) echo nas ;;
+    terramaster:smb)  t "Control Panel > SMB File Service (TOS 7: File Service > SMB)" \
+                        "Control Panel > SMB File Service (TOS 7: File Service > SMB)" ;;
+    terramaster:bloqueio) t "Control Panel > General Settings > Security > Accounts > Enable automatic blocking, e a Blocklist ao lado." \
+                            "Control Panel > General Settings > Security > Accounts > Enable automatic blocking, and the Blocklist next to it." ;;
+    terramaster:achar) t "Programa TNAS PC, ou a lista de aparelhos do roteador" "TNAS PC app, or the router's device list" ;;
+
+    ugreen:nome) echo "UGREEN" ;;
+    ugreen:tipo) echo nas ;;
+    ugreen:smb)  t "Painel de controle > Serviço de arquivos > SMB > Ativar serviço SMB" \
+                   "Control Panel > File Service > SMB > Enable SMB service" ;;
+    ugreen:bloqueio) t "Painel de controle > Segurança > Bloqueio automático de IP; para liberar, Block management > Remover." \
+                       "Control Panel > Security > IP Auto Block; to unblock, Block management > Remove." ;;
+    ugreen:achar) t "App UGREEN NAS, ou a lista de aparelhos do roteador" "UGREEN NAS app, or the router's device list" ;;
+
+    buffalo:nome) echo "Buffalo" ;;
+    buffalo:tipo) echo nas ;;
+    buffalo:smb)  t "Settings > File Sharing > ajustes ao lado de SMB > Edit; em cada pasta, LAN Protocol Support > SMB (Windows/Mac). Modelos antigos só falam SMB1: nesse caso use o menu Avançado." \
+                    "Settings > File Sharing > settings next to SMB > Edit; on each folder, LAN Protocol Support > SMB (Windows/Mac). Older models only speak SMB1: then use the Advanced menu." ;;
+    buffalo:achar) t "NAS Navigator2 (programa para computador)" "NAS Navigator2 (desktop app)" ;;
+
+    netgear:nome) echo "Netgear ReadyNAS" ;;
+    netgear:tipo) echo nas ;;
+    netgear:smb)  t "System > Settings > Services > SMB" "System > Settings > Services > SMB" ;;
+    netgear:achar) t "RAIDar (programa para computador) ou o visor do aparelho; o painel fica em https://<endereço>/admin" \
+                     "RAIDar (desktop app) or the device's display; the admin page is https://<address>/admin" ;;
+
+    asus:nome) echo "ASUS" ;;
+    asus:tipo) echo router ;;
+    asus:smb)  t "USB Application > Servers Center > Compartilhamento de local de rede (Samba) / Cloud Disk > Ativar compartilhamento. Modelos antigos podem falar só SMB1." \
+                 "USB Application > Servers Center > Network Place (Samba) Share / Cloud Disk > Enable Share. Older models may only speak SMB1." ;;
+    asus:achar) t "http://www.asusrouter.com ou o app ASUS Router" "http://www.asusrouter.com or the ASUS Router app" ;;
+
+    tplink:nome) echo "TP-Link" ;;
+    tplink:tipo) echo router ;;
+    tplink:smb)  t "Avançado > USB > Dispositivo de Armazenamento USB > Método de acesso > Samba (o menu varia conforme o modelo). Muitos modelos antigos só falam SMB1." \
+                   "Advanced > USB > USB Storage Device > Access Method > Samba for Windows (the menu varies by model). Many older models only speak SMB1." ;;
+    tplink:achar) t "http://tplinkwifi.net ou o app Tether" "http://tplinkwifi.net or the Tether app" ;;
+
+    fritzbox:nome) echo "FRITZ!Box" ;;
+    fritzbox:tipo) echo router ;;
+    fritzbox:smb)  t "Home Network > USB / Storage > Home Network Sharing > acesso como unidade de rede (SMB); o usuário do FRITZ!Box precisa da permissão Access to NAS contents." \
+                     "Home Network > USB / Storage > Home Network Sharing > access as a network drive (SMB); the FRITZ!Box user needs the Access to NAS contents permission." ;;
+    fritzbox:achar) t "http://fritz.box" "http://fritz.box" ;;
+
+    windows:nome) echo "Windows" ;;
+    windows:tipo) echo pc ;;
+    windows:smb)  t "Em Configurações > Rede e Internet > Wi-Fi ou Ethernet, deixe o Tipo de perfil de rede em Rede privada; procure \"Gerenciar configurações avançadas de compartilhamento\" e ligue o compartilhamento de arquivos nas redes privadas. Para compartilhar a pasta: botão direito > Mostrar mais opções > Conceder acesso a > Pessoas específicas. Use um usuário com senha: o Windows 11 recusa visitante." \
+                    "In Settings > Network & internet > Wi-Fi or Ethernet, set Network profile type to Private network; search for \"Manage advanced sharing settings\" and turn on file sharing for private networks. To share the folder: right-click > Show more options > Give access to > Specific people. Use a user with a password: Windows 11 refuses guests." ;;
+    windows:bloqueio) t "No firewall do Windows, o grupo de regras Compartilhamento de Arquivos e Impressoras precisa estar liberado na rede privada." \
+                        "In Windows Firewall, the File and Printer Sharing rule group must be allowed on the private network." ;;
+    windows:achar) t "Configurações > Rede e Internet > Wi-Fi ou Ethernet > endereço IPv4" \
+                     "Settings > Network & internet > Wi-Fi or Ethernet > IPv4 address" ;;
+
+    mac:nome) echo "Mac" ;;
+    mac:tipo) echo pc ;;
+    mac:smb)  t "Ajustes do Sistema > Geral > Compartilhamento > botão (i) de Compartilhamento de Arquivos > Opções > Compartilhar arquivos e pastas usando SMB, e em Compartilhamento de Arquivos do Windows marque Ativo no seu usuário (pede a senha; sem isso o Mac recusa a conexão)." \
+                "System Settings > General > Sharing > (i) next to File Sharing > Options > Share files and folders using SMB, and under Windows File Sharing turn On your user (it asks for the password; without it the Mac refuses the connection)." ;;
+    mac:bloqueio) t "Ajustes do Sistema > Rede > Firewall > Opções: bloquear todas as conexões de entrada impede o compartilhamento." \
+                    "System Settings > Network > Firewall > Options: blocking all incoming connections stops sharing." ;;
+    mac:achar) t "Ajustes do Sistema > Geral > Compartilhamento > Compartilhamento de Arquivos mostra o endereço como smb://..." \
+                 "System Settings > General > Sharing > File Sharing shows the address as smb://..." ;;
+    *) echo "" ;;
+  esac
+}
+
+# descrever_aparelho <marca> -> "um NAS Synology", "um computador Windows"...
+descrever_aparelho() {
+  local m="$1"
+  case "$(marca_info "$m" tipo)" in
+    nas)    printf '%s %s' "$(t 'um NAS' 'a')" "$(marca_info "$m" nome)$(t '' ' NAS')" ;;
+    router) printf '%s %s' "$(t 'um roteador' 'a')" "$(marca_info "$m" nome)$(t '' ' router')" ;;
+    pc)     printf '%s %s' "$(t 'um computador' 'a')" "$(marca_info "$m" nome)$(t '' ' computer')" ;;
+    *)      t 'um aparelho' 'a device' ;;
+  esac
+}
+
+# instrucoes_marca <marca> <smb|bloqueio|achar>
+instrucoes_marca() {
+  local m="$1" campo="$2" txt
+  if [[ -z "$m" ]]; then
+    case "$campo" in
+      smb)      say "    No painel do aparelho, procure por SMB, \"Compartilhamento Windows\" ou CIFS e ligue." \
+                    "    In the device's admin page, look for SMB, \"Windows file sharing\" or CIFS and turn it on." ;;
+      bloqueio) say "    No painel do aparelho, procure por bloqueio automático, lista de bloqueio ou firewall." \
+                    "    In the device's admin page, look for auto block, block list or firewall." ;;
+      achar)    say "    No app ou na página do seu roteador, procure a lista de aparelhos conectados." \
+                    "    In your router's app or admin page, look for the list of connected devices." ;;
+    esac
+    return 0
+  fi
+  txt="$(marca_info "$m" "$campo")"
+  [[ -n "$txt" ]] || return 0
+  printf '    %s: %s\n' "$(marca_info "$m" nome)" "$txt"
+  [[ "$campo" == "achar" ]] || say "    (Os nomes podem mudar um pouco conforme a versão do sistema do aparelho.)" \
+                                  "    (Names may differ slightly depending on the device's software version.)"
+}
+
+# escolher_marca -> MARCA ("" = não sei)
+escolher_marca() {
+  local labels=() m
+  for m in "${MARCAS[@]}"; do labels+=("$(marca_info "$m" nome)"); done
+  labels+=("$(t 'Não sei / outro' "Don't know / other")")
+  echo
+  say "Qual é a marca do seu NAS ou aparelho?" "What brand is your NAS or device?"
+  menu_select "${labels[@]}"
+  MARCA=""
+  (( SELECTED_INDEX >= 1 && SELECTED_INDEX <= ${#MARCAS[@]} )) && MARCA="${MARCAS[$((SELECTED_INDEX - 1))]}"
+  return 0
+}
+
+# ── Diagnóstico quando não acha / diagnosis when nothing is found ────────────
+
+DIAG_IPS=(); DIAG_ABERTAS=(); DIAG_445=(); DIAG_MARCAS=()
+
+# investigar_vizinhos: sonda as portas típicas de cada aparelho que respondeu ao
+# ARP durante a busca (a própria busca preenche a tabela de vizinhos).
+# investigar_vizinhos: probes the usual ports on every device that answered ARP
+# during the scan (the scan itself fills the neighbour table).
+investigar_vizinhos() {
+  local iface ip tmp n=0
+  DIAG_IPS=(); DIAG_ABERTAS=(); DIAG_445=(); DIAG_MARCAS=()
+  iface="$(ip -o -4 route show to default 2>/dev/null | awk '{print $5; exit}')"
+  [[ -n "$iface" ]] || return 0
+  tmp="$(mktemp -d)" || return 0
+  while read -r ip; do
+    [[ -n "$ip" && "$ip" != "$SCAN_SELF_IP" ]] || continue
+    (
+      local p r ab="" s445
+      for p in 135 139 "${PORTAS_PAINEL[@]}"; do
+        [[ "$(sondar_porta "$ip" "$p" 1)" == "aberta" ]] && ab="$ab $p"
+      done
+      s445="$(sondar_porta "$ip" 445 2)"
+      printf '%s|%s|%s\n' "$ip" "${ab# }" "$s445" > "$tmp/$ip"
+    ) &
+    n=$((n + 1))
+    (( n % 32 == 0 )) && wait
+  done < <(ip -4 neigh show dev "$iface" 2>/dev/null | awk '/lladdr/ && $NF != "FAILED" {print $1}')
+  wait
+  local f linha ab s
+  for f in "$tmp"/*; do
+    [[ -f "$f" ]] || continue
+    IFS='|' read -r ip ab s < "$f"
+    identificar_marca "$ip" "$ab" sondado
+    DIAG_IPS+=("$ip"); DIAG_ABERTAS+=("$ab"); DIAG_445+=("$s"); DIAG_MARCAS+=("$MARCA")
+  done
+  rm -rf "$tmp"
+}
+
+# tela_nao_achou -> mostra as causas prováveis, da mais provável para a menos
+tela_nao_achou() {
+  echo
+  say "Não encontrei nenhum NAS ou computador compartilhando pastas na sua rede." \
+      "I found no NAS or computer sharing folders on your network."
+  if [[ -z "$SCAN_PREFIX" ]]; then
+    echo
+    say "Este computador não está conectado a nenhuma rede. Confira o cabo ou o Wi-Fi." \
+        "This computer is not connected to any network. Check the cable or the Wi-Fi."
+    return 0
+  fi
+  say "Investigando o motivo (leva até 30 segundos)..." "Looking into why (takes up to 30 seconds)..."
+  investigar_vizinhos
+
+  local achados=0 i m ab s tipo
+  echo
+  for i in "${!DIAG_IPS[@]}"; do
+    m="${DIAG_MARCAS[$i]}"; ab=" ${DIAG_ABERTAS[$i]} "; s="${DIAG_445[$i]}"
+    tipo="$(marca_info "$m" tipo)"
+    [[ "$s" == "aberta" ]] && continue
+    if [[ "$tipo" == "pc" ]]; then
+      printf '%s %s %s\n' "$(t '- Em' '- At')" "${DIAG_IPS[$i]}" \
+        "$(t "há $(descrever_aparelho "$m"). Se a pasta está nele, ligue o compartilhamento de arquivos:" \
+             "there is $(descrever_aparelho "$m"). If the folder is on it, turn file sharing on:")"
+      instrucoes_marca "$m" smb
+      achados=$((achados + 1))
+    elif [[ "$ab" == *" 139 "* ]]; then
+      printf '%s %s %s\n' "$(t '- Em' '- At')" "${DIAG_IPS[$i]}" \
+        "$(t "há $(descrever_aparelho "$m") que só fala a versão antiga e insegura do protocolo (SMB1). Ative o SMB2 ou SMB3 nele; se não der, o menu Avançado consegue conectar assim mesmo." \
+             "there is $(descrever_aparelho "$m") that only speaks the old, insecure protocol version (SMB1). Turn on SMB2 or SMB3 on it; if that is not possible, the Advanced menu can still connect.")"
+      instrucoes_marca "$m" smb
+      achados=$((achados + 1))
+    elif [[ "$tipo" == "nas" && "$s" == "recusada" ]]; then
+      printf '%s %s %s\n' "$(t '- Em' '- At')" "${DIAG_IPS[$i]}" \
+        "$(t "há $(descrever_aparelho "$m"), mas o compartilhamento de pastas (SMB) está desligado nele." \
+             "there is $(descrever_aparelho "$m"), but folder sharing (SMB) is turned off on it.")"
+      instrucoes_marca "$m" smb
+      achados=$((achados + 1))
+    elif [[ "$tipo" == "nas" ]]; then
+      printf '%s %s %s\n' "$(t '- Em' '- At')" "${DIAG_IPS[$i]}" \
+        "$(t "há $(descrever_aparelho "$m"), mas ele não aceita conexão de pastas deste computador. Ou o SMB está desligado, ou o aparelho bloqueou este computador (bloqueio automático depois de senhas erradas, ou firewall)." \
+             "there is $(descrever_aparelho "$m"), but it does not accept folder connections from this computer. Either SMB is off, or the device blocked this computer (auto block after wrong passwords, or a firewall).")"
+      instrucoes_marca "$m" smb
+      instrucoes_marca "$m" bloqueio
+      achados=$((achados + 1))
+    elif [[ "$tipo" == "router" ]]; then
+      printf '%s %s\n' "$(t '- Seu roteador' '- Your router')" \
+        "$(t "($(marca_info "$m" nome), em ${DIAG_IPS[$i]}) também pode compartilhar um HD ou pendrive ligado na USB, se for o seu caso:" \
+             "($(marca_info "$m" nome), at ${DIAG_IPS[$i]}) can also share a disk or USB stick plugged into it, if that is your case:")"
+      instrucoes_marca "$m" smb
+    fi
+  done
+
+  # Aparelhos que se anunciam com pastas mas não respondem daqui.
+  # Devices that announce folders but do not answer from here.
+  if [[ -n "$MDNS_CACHE" ]]; then
+    local nome end
+    while IFS=';' read -r _ _ _ nome _ _ _ end _; do
+      [[ -n "$end" && "$end" != "$SCAN_SELF_IP" ]] || continue
+      porta_aberta "$end" 445 2 && continue
+      nome="$(mdns_texto "$nome")"
+      printf '%s\n' "$(t "- \"$nome\" se anuncia na rede com pastas compartilhadas (endereço $end), mas não consegui falar com ele: pode estar em outra rede, atrás de um firewall ou ainda ligando." \
+                         "- \"$nome\" announces shared folders on the network (address $end), but I could not reach it: it may be on another network, behind a firewall, or still starting.")"
+      achados=$((achados + 1))
+    done < <(grep ';_smb._tcp;' <<< "$MDNS_CACHE" | grep ';IPv4;' | sort -u -t';' -k8,8 || true)
+  fi
+
+  if [[ -n "$SCAN_PLEN" ]] && (( SCAN_PLEN < 24 )); then
+    say "- Sua rede é grande e eu só procurei perto do seu endereço ($SCAN_PREFIX.x). Se você sabe o nome ou o endereço do NAS, digite." \
+        "- Your network is large and I only searched near your own address ($SCAN_PREFIX.x). If you know the NAS's name or address, type it in."
+    achados=$((achados + 1))
+  fi
+
+  if (( achados == 0 )); then
+    say "Nada respondeu. As causas mais comuns:" "Nothing answered. The most common causes:"
+    say "  1. O NAS está desligado ou ainda ligando (depois de uma queda de energia ele pode levar vários minutos)." \
+        "  1. The NAS is off or still starting (after a power cut it can take several minutes)."
+    say "  2. Este computador está em outra rede: Wi-Fi de visitantes, outro roteador, cabo em outra rede ou VPN ligada." \
+        "  2. This computer is on another network: guest Wi-Fi, another router, a cable to another network, or a VPN."
+    say "  3. O Wi-Fi isola os aparelhos entre si (comum em redes de visitantes e em alguns roteadores de operadora)." \
+        "  3. The Wi-Fi keeps devices apart from each other (common on guest networks and some ISP routers)."
+    echo
+    say "Se a pasta está num computador:" "If the folder is on a computer:"
+    instrucoes_marca windows smb
+    instrucoes_marca mac smb
+  fi
+  return 0
+}
+
+# esperar_servidor -> 0 quando algum servidor aparece
+esperar_servidor() {
+  local fim=$(( $(date +%s) + 900 )) _
+  echo
+  say "Vou procurar a cada 10 segundos, por até 15 minutos. Aperte ENTER para parar." \
+      "I will search every 10 seconds, for up to 15 minutes. Press ENTER to stop."
+  while (( $(date +%s) < fim )); do
+    escanear_rede "$SCAN_PREFIX"
+    if (( ${#SCAN_HOSTS[@]} > 0 )); then
+      echo
+      say "Apareceu!" "It showed up!"
+      return 0
+    fi
+    printf '.'
+    if read -r -t 10 _; then echo; return 1; fi
+  done
+  echo
+  say "Passaram 15 minutos e nada apareceu." "15 minutes went by and nothing showed up."
+  return 1
+}
+
+# como_achar_endereco
+como_achar_endereco() {
+  escolher_marca
+  echo
+  instrucoes_marca "$MARCA" achar
+  [[ -n "$MARCA" ]] && instrucoes_marca "" achar
+  return 0
+}
+
+# testar_endereco <servidor> -> 0 se dá para conectar; senão explica o motivo
+testar_endereco() {
+  local srv="$1" s ip ab="" p
+  SUGESTAO_LOCAL=""
+  if ! e_ipv4 "$srv"; then
+    ip="$(timeout 3 getent hosts "$srv" 2>/dev/null | awk '{print $1; exit}' || true)"
+    if [[ -z "$ip" ]]; then
+      echo
+      say "Não conheço o nome \"$srv\" nesta rede." "I don't know the name \"$srv\" on this network."
+      if [[ "$srv" != *.* ]] && timeout 3 getent hosts "$srv.local" &>/dev/null; then
+        say "  Mas \"$srv.local\" funciona." "  But \"$srv.local\" works."
+        SUGESTAO_LOCAL="$srv.local"
+      else
+        say "  Tente com .local no fim (ex.: $srv.local) ou use o endereço numérico." \
+            "  Try it with .local at the end (e.g. $srv.local) or use the numeric address."
+      fi
+      return 1
+    fi
+  else
+    ip="$srv"
+  fi
+  s="$(sondar_porta "$ip" 445 3)"
+  [[ "$s" == "aberta" ]] && return 0
+  for p in 135 139 "${PORTAS_PAINEL[@]}"; do
+    [[ "$(sondar_porta "$ip" "$p" 1)" == "aberta" ]] && ab="$ab $p"
+  done
+  identificar_marca "$ip" "${ab# }" sondado
+  echo
+  if [[ " $ab " == *" 139 "* ]]; then
+    say "O aparelho responde, mas só fala a versão antiga e insegura do protocolo (SMB1). Ative o SMB2 ou SMB3 nele, ou use o menu Avançado." \
+        "The device answers, but only speaks the old, insecure protocol version (SMB1). Turn on SMB2 or SMB3 on it, or use the Advanced menu."
+    instrucoes_marca "$MARCA" smb
+  elif [[ "$s" == "recusada" ]]; then
+    say "O aparelho responde, mas o compartilhamento de pastas (SMB) está desligado nele." \
+        "The device answers, but folder sharing (SMB) is turned off on it."
+    instrucoes_marca "$MARCA" smb
+  elif [[ -n "$ab" ]] || ping -c1 -W1 "$ip" &>/dev/null; then
+    say "O aparelho responde, mas recusou a conexão de pastas deste computador: SMB desligado, bloqueio automático depois de senhas erradas, ou firewall." \
+        "The device answers, but refused the folder connection from this computer: SMB off, auto block after wrong passwords, or a firewall."
+    instrucoes_marca "$MARCA" smb
+    instrucoes_marca "$MARCA" bloqueio
+  else
+    say "O endereço não responde: o aparelho está desligado, ainda ligando, ou em outra rede." \
+        "The address does not answer: the device is off, still starting, or on another network."
+  fi
+  return 1
+}
+
+# ler_endereco -> SERVIDOR (vazio = voltar)
+ler_endereco() {
+  local s=""
+  SERVIDOR=""
+  while true; do
+    echo
+    read -rp "$(t 'Nome ou endereço do NAS (ENTER volta): ' 'NAS name or address (ENTER goes back): ')" s || true
+    s="${s//\\//}"; s="${s#//}"; s="${s#/}"; s="${s%%/*}"
+    [[ -n "$s" ]] || return 0
+    if testar_endereco "$s"; then SERVIDOR="$s"; return 0; fi
+    if [[ -n "$SUGESTAO_LOCAL" ]] && sim_nao "Usar \"$SUGESTAO_LOCAL\"?" "Use \"$SUGESTAO_LOCAL\"?" s; then
+      s="$SUGESTAO_LOCAL"
+      if testar_endereco "$s"; then SERVIDOR="$s"; return 0; fi
+    fi
+    echo
+    menu_select "$(t 'Tentar outro endereço' 'Try another address')" \
+                "$(t 'Esperar este aparelho ligar' 'Wait for this device to start')" \
+                "$(t 'Voltar' 'Back')"
+    case "$SELECTED_INDEX" in
+      1) continue ;;
+      2)
+        local fim=$(( $(date +%s) + 900 )) _
+        say "Vou tentar a cada 10 segundos, por até 15 minutos. Aperte ENTER para parar." \
+            "I will try every 10 seconds, for up to 15 minutes. Press ENTER to stop."
+        while (( $(date +%s) < fim )); do
+          if porta_aberta "$s" 445 3; then echo; say "Respondeu!" "It answered!"; SERVIDOR="$s"; return 0; fi
+          printf '.'
+          if read -r -t 10 _; then break; fi
+        done
+        echo
+        ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+# encontrar_servidor -> SERVIDOR (vazio = voltar)
+encontrar_servidor() {
+  local tempo=1
+  SERVIDOR=""
+  local labels=() nomes=() fontes=() h desc outros=() local_n
+  while true; do
+    labels=(); nomes=(); fontes=(); outros=()
+    detectar_prefixo_rede || true
+    SCAN_HOSTS=()
+    echo
+    if [[ -n "$SCAN_PREFIX" ]]; then
+      say "Procurando NAS e computadores na sua rede..." "Looking for NAS devices and computers on your network..."
+      SCAN_TIMEOUT=$tempo escanear_rede "$SCAN_PREFIX"
+    fi
+
+    if (( ${#SCAN_HOSTS[@]} > 0 )); then
+      for h in "${SCAN_HOSTS[@]}"; do [[ "$h" != "$SCAN_SELF_IP" ]] && outros+=("$h"); done
+      SCAN_HOSTS=(${outros[@]+"${outros[@]}"})
+    fi
+
+    if (( ${#SCAN_HOSTS[@]} > 0 )); then
+      for h in "${SCAN_HOSTS[@]}"; do
+        nome_do_host "$h"
+        # Nome NetBIOS (ou nenhum): se <nome>.local resolve para o mesmo
+        # endereço, ele serve de endereço de montagem e sobrevive à troca de IP.
+        # NetBIOS name (or none): if <name>.local resolves to the same address,
+        # it can be the mount address and survives an IP change.
+        if [[ "$HOST_NAME_SRC" != "dns" ]]; then
+          local_n=""
+          if [[ -n "$HOST_NAME" ]]; then
+            local_n="${HOST_NAME,,}.local"
+          else
+            coletar_mdns
+            local_n="$(awk -F';' -v ip="$h" '$3 == "IPv4" && $8 == ip {print $7; exit}' <<< "$MDNS_CACHE" || true)"
+          fi
+          if [[ -n "$local_n" && "$(timeout 3 getent hosts "$local_n" 2>/dev/null | awk '{print $1; exit}' || true)" == "$h" ]]; then
+            HOST_NAME="$local_n"; HOST_NAME_SRC="dns"
+          fi
+        fi
+        nomes+=("$HOST_NAME"); fontes+=("$HOST_NAME_SRC")
+        identificar_marca "$h"
+        desc=""
+        [[ -n "$MARCA" ]] && desc=": $(descrever_aparelho "$MARCA")"
+        if [[ -n "$HOST_NAME" ]]; then labels+=("$HOST_NAME$desc ($h)"); else labels+=("$h$desc"); fi
+      done
+      local n=${#labels[@]}
+      labels+=("$(t 'O meu não está na lista' 'Mine is not on the list')" \
+               "$(t 'Digitar o nome ou o endereço' 'Type the name or address')" \
+               "$(t 'Voltar' 'Back')")
+      echo
+      say "Encontrei estes. Qual é o seu?" "I found these. Which one is yours?"
+      menu_select "${labels[@]}"
+      local k="$SELECTED_INDEX"
+      if (( k >= 1 && k <= n )); then
+        SERVIDOR="${SCAN_HOSTS[$((k - 1))]}"
+        if [[ -n "${nomes[$((k - 1))]}" && "${fontes[$((k - 1))]}" == "dns" ]]; then
+          SERVIDOR="${nomes[$((k - 1))]}"
+          say "Vou usar o nome \"$SERVIDOR\", que continua valendo se o endereço do NAS mudar." \
+              "I will use the name \"$SERVIDOR\", which keeps working if the NAS's address changes."
+        else
+          say "Este aparelho não tem um nome que este computador reconheça, então vou usar o endereço $SERVIDOR. Se o roteador trocar esse endereço, a pasta para de conectar: reserve o endereço no roteador (procure por \"reserva de DHCP\" ou \"IP fixo\")." \
+              "This device has no name this computer recognises, so I will use the address $SERVIDOR. If the router changes that address the folder stops connecting: reserve the address on the router (look for \"DHCP reservation\" or \"static IP\")."
+        fi
+        return 0
+      elif (( k == n + 2 )); then
+        ler_endereco; [[ -n "$SERVIDOR" ]] && return 0; continue
+      elif (( k != n + 1 )); then
+        return 0
+      fi
+    fi
+
+    tela_nao_achou
+    echo
+    menu_select "$(t 'Esperar o NAS ligar' 'Wait for the NAS to start')" \
+                "$(t 'Procurar de novo, com mais tempo' 'Search again, more slowly')" \
+                "$(t 'Digitar o nome ou o endereço' 'Type the name or address')" \
+                "$(t 'Como descobrir o endereço do NAS' "How to find the NAS's address")" \
+                "$(t 'Voltar' 'Back')"
+    case "$SELECTED_INDEX" in
+      1) esperar_servidor || true ;;
+      2) tempo=3 ;;
+      3) ler_endereco; [[ -n "$SERVIDOR" ]] && return 0 ;;
+      4) como_achar_endereco; echo; read -rp "$(msg press_enter)" _ || true ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+# explicar_falha_login <saida do smbclient> <tentativa>
+explicar_falha_login() {
+  local out="$1" n="$2"
+  case "$out" in
+    *NT_STATUS_LOGON_FAILURE*|*NT_STATUS_WRONG_PASSWORD*|*NT_STATUS_NO_SUCH_USER*)
+      say "Usuário ou senha errados." "Wrong user name or password."
+      (( n >= 2 )) && say "  Cuidado: muitos NAS bloqueiam o computador depois de algumas senhas erradas seguidas." \
+                          "  Careful: many NAS devices block the computer after a few wrong passwords in a row."
+      ;;
+    *NT_STATUS_ACCOUNT_LOCKED_OUT*|*NT_STATUS_ACCOUNT_DISABLED*)
+      say "Esta conta está bloqueada ou desativada no NAS. Libere-a no painel do NAS." \
+          "This account is locked or disabled on the NAS. Unlock it in the NAS's admin page." ;;
+    *NT_STATUS_ACCESS_DENIED*)
+      say "O NAS recusou este usuário. Confira no painel se ele tem permissão para usar o compartilhamento de pastas (SMB)." \
+          "The NAS refused this user. Check in its admin page that the user may use folder sharing (SMB)." ;;
+    *"protocol negotiation failed"*|*NT_STATUS_INVALID_NETWORK_RESPONSE*|*NT_STATUS_NOT_SUPPORTED*)
+      say "O aparelho só fala uma versão antiga do protocolo (SMB1). Ative o SMB2 ou SMB3 nele, ou use o menu Avançado." \
+          "The device only speaks an old protocol version (SMB1). Turn on SMB2 or SMB3 on it, or use the Advanced menu." ;;
+    *NT_STATUS_CONNECTION_REFUSED*|*NT_STATUS_IO_TIMEOUT*|*NT_STATUS_HOST_UNREACHABLE*|*NT_STATUS_CONNECTION_RESET*|*NT_STATUS_CONNECTION_DISCONNECTED*)
+      say "O NAS parou de responder ou bloqueou este computador (bloqueio automático depois de senhas erradas)." \
+          "The NAS stopped answering or blocked this computer (auto block after wrong passwords)." ;;
+    *)
+      say "Não consegui entrar. Detalhes técnicos:" "Could not log in. Technical details:"
+      echo "$out" | sed 's/^/    /' | head -n 4 ;;
+  esac
+}
+
+# entrou_como_visitante <servidor>
+# Muitos NAS (Samba com "map to guest = bad user") aceitam usuário ou senha
+# errados como visitante. Se um usuário inventado vê exatamente as mesmas
+# pastas, a lista não prova que a senha está certa.
+# Many NAS devices (Samba with "map to guest = bad user") take a wrong user or
+# password as a guest. If a made-up user sees exactly the same folders, the
+# listing does not prove the password is right.
+entrou_como_visitante() {
+  local srv="$1" antes=("${SHARE_LIST[@]}") coment=("${SHARE_COMMENTS[@]}") saida="$LIST_OUTPUT" rc=0 igual=1
+  listar_shares "$srv" "smbwizard-$RANDOM$RANDOM" "x$RANDOM$RANDOM" "" || rc=$?
+  if (( rc != 0 )) || [[ "${SHARE_LIST[*]-}" != "${antes[*]}" ]]; then igual=0; fi
+  SHARE_LIST=("${antes[@]}"); SHARE_COMMENTS=("${coment[@]}"); LIST_OUTPUT="$saida"
+  (( igual == 1 ))
+}
+
+# ── Conectar / connect ───────────────────────────────────────────────────────
+
+assistente_conectar() {
+  if ! command -v mount.cifs &>/dev/null || ! command -v smbclient &>/dev/null; then
+    echo
+    say "Para conectar pastas da rede falta instalar dois programas (cifs-utils e smbclient). Abra o smb-wizard de novo e aceite a instalação, ou instale pelo gerenciador do sistema." \
+        "Two programs are missing to connect network folders (cifs-utils and smbclient). Start smb-wizard again and accept the install, or install them with your system's package manager."
+    return
+  fi
+
+  encontrar_servidor
+  [[ -n "$SERVIDOR" ]] || return 0
+  local SERVER="$SERVIDOR"
+
+  # Login: a própria listagem das pastas confere a senha.
+  # Login: listing the folders is what checks the password.
+  local USERNAME="" PASSWORD="" DOMAIN="" tentativa=1 rc
+  while true; do
+    echo
+    say "Usuário e senha do NAS (os mesmos que você usa para abrir as pastas dele):" \
+        "The NAS's user name and password (the ones you use to open its folders):"
+    read -rp "$(t '  Usuário: ' '  User: ')" USERNAME || return 0
+    read -rsp "$(t '  Senha: ' '  Password: ')" PASSWORD || true
+    echo
+    DOMAIN=""
+    if [[ "$USERNAME" == *\\* ]]; then DOMAIN="${USERNAME%%\\*}"; USERNAME="${USERNAME#*\\}"; fi
+    if [[ -z "$USERNAME" ]]; then
+      say "O usuário é obrigatório. Para acesso de visitante, use o menu Avançado." \
+          "The user name is required. For guest access, use the Advanced menu."
+      continue
+    fi
+    rc=0
+    listar_shares "$SERVER" "$USERNAME" "$PASSWORD" "$DOMAIN" || rc=$?
+    if (( rc == 0 )) && entrou_como_visitante "$SERVER"; then
+      echo
+      say "O NAS deixou entrar, mas como visitante: provavelmente o usuário ou a senha estão errados. Só aparecem as pastas abertas a visitantes." \
+          "The NAS let you in, but as a guest: the user name or password is probably wrong. Only the folders open to guests show up."
+      menu_select "$(t 'Digitar de novo' 'Type them again')" "$(t 'Seguir assim mesmo' 'Carry on anyway')" "$(t 'Voltar' 'Back')"
+      case "$SELECTED_INDEX" in
+        1) tentativa=$((tentativa + 1)); (( tentativa > 3 )) && return 0; continue ;;
+        2) ;;
+        *) return 0 ;;
+      esac
+    fi
+    (( rc == 0 )) && break
+    echo
+    if (( rc == 2 )); then
+      say "O login funcionou, mas esse usuário não vê nenhuma pasta compartilhada. No painel do NAS, dê a ele permissão nas pastas." \
+          "The login worked, but this user sees no shared folder. In the NAS's admin page, give the user access to the folders."
+    else
+      explicar_falha_login "$LIST_OUTPUT" "$tentativa"
+    fi
+    if (( tentativa >= 3 )); then
+      say "Parei depois de 3 tentativas, para o NAS não bloquear este computador." \
+          "I stopped after 3 attempts, so the NAS does not block this computer."
+      return
+    fi
+    sim_nao "Tentar de novo?" "Try again?" s || return 0
+    tentativa=$((tentativa + 1))
+  done
+
+  # Pastas / folders
+  echo
+  say "Quais pastas você quer neste computador?" "Which folders do you want on this computer?"
+  msg deps_hint; echo
+  local slabels=() i
+  for i in "${!SHARE_LIST[@]}"; do
+    if [[ -n "${SHARE_COMMENTS[$i]}" ]]; then slabels+=("${SHARE_LIST[$i]} ($(t 'descrição' 'description'): ${SHARE_COMMENTS[$i]})")
+    else slabels+=("${SHARE_LIST[$i]}"); fi
+  done
+  menu_multiselect "${slabels[@]}"
+  local escolhidas=()
+  for i in ${SELECTED_INDEXES[@]+"${SELECTED_INDEXES[@]}"}; do escolhidas+=("${SHARE_LIST[$((i - 1))]}"); done
+  if (( ${#escolhidas[@]} == 0 )); then
+    say "Nenhuma pasta escolhida." "No folder chosen."
+    return
+  fi
+
+  # Onde aparecem / where they show up
+  local base="$MOUNT_BASE" sh mps=()
+  while true; do
+    mps=()
+    for sh in "${escolhidas[@]}"; do mps+=("$base/$(nome_pasta "$sh")"); done
+    echo
+    say "Elas vão aparecer neste computador em:" "They will show up on this computer at:"
+    for i in "${!mps[@]}"; do echo "    ${mps[$i]}"; done
+    menu_select "$(t 'Sim, nesses lugares (recomendado)' 'Yes, there (recommended)')" \
+                "$(t 'Escolher outra pasta' 'Pick another folder')"
+    (( SELECTED_INDEX == 2 )) || break
+    local b=""
+    read -rp "$(t 'Pasta onde elas vão ficar: ' 'Folder to put them in: ')" b || true
+    [[ -n "$b" ]] && base="$(realpath -m "$b")"
+  done
+
+  # Conflitos: conexão já existente ou pasta com arquivos deste computador.
+  # Conflicts: an existing connection, or a folder holding this computer's files.
+  local finais=() destinos=() substituir=() mp
+  for i in "${!escolhidas[@]}"; do
+    sh="${escolhidas[$i]}"; mp="${mps[$i]}"
+    if [[ -f "$(unidade_de "$mp")" ]]; then
+      echo
+      say "Já existe uma pasta da rede conectada em $mp." "There is already a network folder connected at $mp."
+      menu_select "$(t 'Substituir a conexão que já existe' 'Replace the existing connection')" \
+                  "$(t 'Pular esta pasta' 'Skip this folder')"
+      (( SELECTED_INDEX == 1 )) || continue
+      finais+=("$sh"); destinos+=("$mp"); substituir+=(1)
+    elif [[ -d "$mp" ]] && [[ -n "$(ls -A "$mp" 2>/dev/null)" ]]; then
+      echo
+      say "A pasta $mp já tem arquivos deste computador. Para não escondê-los, posso guardá-los em $mp-local antes." \
+          "The folder $mp already holds files from this computer. So they are not hidden, I can move them to $mp-local first."
+      menu_select "$(t "Guardar em $mp-local e continuar (recomendado)" "Move them to $mp-local and continue (recommended)")" \
+                  "$(t 'Pular esta pasta' 'Skip this folder')"
+      (( SELECTED_INDEX == 1 )) || continue
+      finais+=("$sh"); destinos+=("$mp"); substituir+=(2)
+    else
+      finais+=("$sh"); destinos+=("$mp"); substituir+=(0)
+    fi
+  done
+  (( ${#finais[@]} > 0 )) || { say "Nada a fazer." "Nothing to do."; return; }
+
+  perguntar_dono
+
+  DEP_SERVICES=""
+  if detectar_docker; then
+    echo
+    say "Algum contêiner do Docker usa essas pastas?" "Does any Docker container use these folders?"
+    say "  (Se usar, o Docker passa a esperar as pastas no boot. Dá para mudar depois.)" \
+        "  (If so, Docker will wait for the folders at boot. You can change it later.)"
+    menu_select "$(t 'Sim' 'Yes')" "$(t 'Não' 'No')" "$(t 'Não sei' "Don't know")"
+    (( SELECTED_INDEX == 1 )) && DEP_SERVICES="$DOCKER_UNIT"
+  fi
+
+  # Resumo em frases / plain summary
+  local lista nas_nome
+  nas_nome="$SERVER"
+  lista="$(printf '%s, ' "${finais[@]}")"; lista="${lista%, }"
+  while true; do
+    echo
+    say "Vou fazer assim:" "Here is the plan:"
+    say "  - Conectar $lista, do NAS $nas_nome." "  - Connect $lista, from the NAS $nas_nome."
+    say "  - Elas aparecem em $base." "  - They show up under $base."
+    if [[ -n "$MOUNT_OWNER" ]]; then
+      say "  - Só $MOUNT_OWNER (e o administrador) pode abrir os arquivos." "  - Only $MOUNT_OWNER (and the administrator) may open the files."
+    else
+      say "  - Todos os usuários e programas deste computador podem abrir os arquivos." "  - Every user and program on this computer may open the files."
+    fi
+    say "  - Se o NAS desligar, este computador liga normalmente e as pastas voltam sozinhas quando ele voltar." \
+        "  - If the NAS goes down, this computer still starts normally and the folders come back by themselves."
+    [[ -n "$DEP_SERVICES" ]] && say "  - O Docker espera as pastas antes de ligar os contêineres." "  - Docker waits for the folders before starting containers."
+    echo
+    menu_select "$(t 'Conectar' 'Connect')" "$(t 'Ver os detalhes técnicos' 'Show the technical details')" "$(t 'Cancelar' 'Cancel')"
+    case "$SELECTED_INDEX" in
+      1) break ;;
+      2)
+        echo
+        for i in "${!finais[@]}"; do echo "    //$SERVER/${finais[$i]} -> ${destinos[$i]}"; done
+        echo "    Options=credentials=/etc/samba-cred-...,vers=default,iocharset=utf8,$(opcoes_permissao "$MOUNT_OWNER"),_netdev,nofail"
+        echo "    $(boot_mode_label 4), smb-wizard-guard.timer"
+        echo "    RequiresMountsFor: ${DEP_SERVICES:-$(t 'nenhum' 'none')}"
+        echo "    $(t 'Credenciais' 'Credentials'): /etc/samba-cred-*.cred (0600, root)"
+        ;;
+      *) say "Cancelado." "Cancelled."; return ;;
+    esac
+  done
+
+  local LOG; LOG="$(mktemp /tmp/smb-wizard-XXXXXX.log)"
+  echo
+  for i in "${!finais[@]}"; do
+    sh="${finais[$i]}"; mp="${destinos[$i]}"
+    printf '  %s ... ' "$sh"
+    if [[ "${substituir[$i]}" == 1 ]]; then
+      coletar_montagens
+      local k
+      SELECTED_UNITS=(); SELECTED_WHERES=(); SELECTED_CREDS=()
+      for k in "${!UNIT_FILES[@]}"; do
+        if [[ "${WHERES[$k]}" == "$mp" ]]; then
+          SELECTED_UNITS=("${UNIT_FILES[$k]}"); SELECTED_WHERES=("$mp"); SELECTED_CREDS=("${CREDS[$k]}")
+        fi
+      done
+      (( ${#SELECTED_UNITS[@]} > 0 )) && remover_selecionadas >> "$LOG" 2>&1
+    elif [[ "${substituir[$i]}" == 2 ]]; then
+      {
+        sudo mkdir -p "$mp-local"
+        liberar_pasta "$mp"
+        sudo find "$mp" -mindepth 1 -maxdepth 1 -exec mv -t "$mp-local"/ {} +
+      } >> "$LOG" 2>&1
+    fi
+    if PROV_AUTO_ROLLBACK=1 provisionar_montagem \
+         "$SERVER" "$sh" "$mp" "$USERNAME" "$PASSWORD" "$DOMAIN" \
+         "default" 4 30 0 "$DEP_SERVICES" >> "$LOG" 2>&1 < /dev/null; then
+      local itens
+      itens="$(timeout 5 find "$mp" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l || echo '?')"
+      say "conectada, $itens itens, em $mp" "connected, $itens items, at $mp"
+    else
+      say "não conectou." "did not connect."
+    fi
+  done
+  echo
+  say "Detalhes técnicos desta operação: $LOG" "Technical details of this run: $LOG"
+}
+
+# ── Mudar / change ───────────────────────────────────────────────────────────
+
+trocar_senha() {
+  local f="$1" cred="$2" what="$3" usuario dominio senha="" rc tentativa=1
+  if [[ -z "$cred" ]] || ! sudo test -f "$cred"; then
+    say "Não achei o arquivo da senha desta pasta. Use Avançado > Editar." \
+        "I could not find this folder's password file. Use Advanced > Edit."
+    return
+  fi
+  usuario="$(sudo grep -m1 '^username=' "$cred" | cut -d= -f2- || true)"
+  dominio="$(sudo grep -m1 '^domain=' "$cred" | cut -d= -f2- || true)"
+  while true; do
+    echo
+    read -rsp "$(t "Nova senha do usuário $usuario no NAS: " "New NAS password for user $usuario: ")" senha || true
+    echo
+    if command -v smbclient &>/dev/null; then
+      rc=0
+      listar_shares "$(servidor_de "$what")" "$usuario" "$senha" "$dominio" || rc=$?
+      if (( rc == 1 )); then
+        explicar_falha_login "$LIST_OUTPUT" "$tentativa"
+        (( tentativa >= 3 )) && return
+        tentativa=$((tentativa + 1))
+        sim_nao "Tentar de novo?" "Try again?" s && continue
+        return
+      fi
+    fi
+    break
+  done
+  {
+    printf 'username=%s\npassword=%s\n' "$usuario" "$senha"
+    [[ -n "$dominio" ]] && printf 'domain=%s\n' "$dominio"
+  } | sudo tee "$cred" > /dev/null
+  sudo chmod 600 "$cred"
+  remontar_montagens "$f" > /dev/null 2>&1 || true
+  say "Senha trocada." "Password changed."
+}
+
+trocar_endereco() {
+  local f="$1" what="$2" novo
+  echo
+  say "Endereço atual: $(servidor_de "$what")" "Current address: $(servidor_de "$what")"
+  ler_endereco
+  [[ -n "$SERVIDOR" ]] || return 0
+  novo="//$SERVIDOR/$(share_de "$what")"
+  novo="$(NOVO="$novo" awk '/^What=/ { print "What=" ENVIRON["NOVO"]; next } { print }' "$f")"
+  printf '%s\n' "$novo" | sudo tee "$f" > /dev/null
+  sudo systemctl daemon-reload
+  remontar_montagens "$f" > /dev/null 2>&1 || true
+  say "Endereço trocado para $SERVIDOR." "Address changed to $SERVIDOR."
+}
+
+assistente_mudar() {
+  escolher_pasta "Qual pasta?" "Which folder?"
+  (( PASTA_IDX >= 0 )) || return 0
+  local f="${UNIT_FILES[$PASTA_IDX]}" what="${WHATS[$PASTA_IDX]}" cred="${CREDS[$PASTA_IDX]}"
+  echo
+  say "O que mudou?" "What changed?"
+  menu_select "$(t 'A senha do NAS mudou' "The NAS's password changed")" \
+              "$(t 'Quem pode abrir os arquivos' 'Who may open the files')" \
+              "$(t 'Programas que precisam desta pasta' 'Programs that need this folder')" \
+              "$(t 'O NAS mudou de endereço ou de nome' "The NAS's address or name changed")" \
+              "$(t 'Opções técnicas (Avançado)' 'Technical options (Advanced)')" \
+              "$(t 'Voltar' 'Back')"
+  case "$SELECTED_INDEX" in
+    1) trocar_senha "$f" "$cred" "$what" ;;
+    2) editar_montagem "$f" 5 ;;
+    3) editar_montagem "$f" 4 ;;
+    4) trocar_endereco "$f" "$what" ;;
+    5) editar_montagem "$f" ;;
+  esac
+  return 0
+}
+
+# ── Desconectar / disconnect ─────────────────────────────────────────────────
+
+assistente_desconectar() {
+  coletar_montagens
+  echo
+  if (( ${#UNIT_FILES[@]} == 0 )); then
+    say "Nenhuma pasta da rede conectada." "No network folder connected."
+    return
+  fi
+  say "Quais pastas desconectar?" "Which folders should be disconnected?"
+  msg deps_hint; echo
+  local labels=() i
+  for i in "${!UNIT_FILES[@]}"; do labels+=("$(rotulo_pasta "$i")"); done
+  menu_multiselect "${labels[@]}"
+  (( ${#SELECTED_INDEXES[@]} > 0 )) || { say "Nada escolhido." "Nothing chosen."; return; }
+
+  local afetados="" idx deps d
+  SELECTED_UNITS=(); SELECTED_WHERES=(); SELECTED_CREDS=()
+  echo
+  for i in "${SELECTED_INDEXES[@]}"; do
+    idx=$((i - 1))
+    SELECTED_UNITS+=("${UNIT_FILES[$idx]}"); SELECTED_WHERES+=("${WHERES[$idx]}"); SELECTED_CREDS+=("${CREDS[$idx]}")
+    echo "    $(rotulo_pasta "$idx")"
+    deps="$(listar_dependencias "$(basename "${UNIT_FILES[$idx]}" .mount)")"
+    for d in $deps; do [[ " $afetados " == *" $d "* ]] || afetados="$afetados $d"; done
+  done
+  say "Os arquivos continuam no NAS; só deixam de aparecer neste computador." \
+      "The files stay on the NAS; they just stop showing up on this computer."
+  [[ -n "$afetados" ]] && say "Estes programas deixam de esperar por elas:$afetados" "These programs stop waiting for them:$afetados"
+  sim_nao "Desconectar?" "Disconnect?" n || { say "Cancelado." "Cancelled."; return; }
+  local LOG; LOG="$(mktemp /tmp/smb-wizard-XXXXXX.log)"
+  remover_selecionadas >> "$LOG" 2>&1 || true
+  say "Pronto. Detalhes técnicos: $LOG" "Done. Technical details: $LOG"
+}
+
+# ── Verificar e consertar / check and fix ────────────────────────────────────
+
+assistente_consertar() {
+  coletar_montagens
+  echo
+  if (( ${#UNIT_FILES[@]} == 0 )); then
+    say "Nenhuma pasta da rede conectada." "No network folder connected."
+    return
+  fi
+  say "Verificando..." "Checking..."
+  local i opts deps d antigo=0 aberto=() remontar=() parados=() problemas=0
+  for i in "${!UNIT_FILES[@]}"; do
+    estado_pasta "${UNIT_FILES[$i]}" "${WHERES[$i]}" "${WHATS[$i]}"
+    opts="$(grep -m1 '^Options=' "${UNIT_FILES[$i]}" | cut -d= -f2-)"
+    case "$ESTADO" in
+      travada|falhou)
+        echo "  - $(rotulo_pasta "$i"): $ESTADO_TXT"
+        remontar+=("${UNIT_FILES[$i]}"); problemas=$((problemas + 1)) ;;
+      esperando)
+        echo "  - $(rotulo_pasta "$i"): $ESTADO_TXT ($(t 'ligue o NAS; ela volta sozinha' 'turn the NAS on; it comes back by itself'))" ;;
+    esac
+    if (( $(unit_boot_mode "${UNIT_FILES[$i]}") != 4 )); then
+      echo "  - $(rotulo_pasta "$i"): $(t 'conectada do jeito antigo, que pode segurar o boot e não volta sozinha' 'connected the old way, which can hold up boot and does not come back by itself')"
+      antigo=1; problemas=$((problemas + 1))
+    fi
+    if [[ ",$opts," == *,noperm,* ]]; then
+      echo "  - $(rotulo_pasta "$i"): $(t 'qualquer usuário ou programa deste computador abre os arquivos' 'any user or program on this computer can open the files')"
+      aberto+=("${UNIT_FILES[$i]}"); problemas=$((problemas + 1))
+    fi
+    for d in $(listar_dependencias "$(basename "${UNIT_FILES[$i]}" .mount)"); do
+      if ! systemctl is-active -q "$d" && [[ " ${parados[*]-} " != *" $d "* ]]; then
+        echo "  - $d $(t 'está parado' 'is stopped')"
+        parados+=("$d"); problemas=$((problemas + 1))
+      fi
+    done
+  done
+  if (( antigo == 0 )) && grep -qsxF "$GUARD_MARK" "${UNIT_FILES[@]}" && ! systemctl is-active -q "$GUARD_NAME.timer"; then
+    say "  - O vigia que reconecta as pastas está desligado." "  - The watcher that reconnects the folders is off."
+    antigo=1; problemas=$((problemas + 1))
+  fi
+  if (( problemas == 0 )); then
+    say "Está tudo certo." "Everything is fine."
+    return
+  fi
+  echo
+  sim_nao "Consertar tudo isso agora?" "Fix all of this now?" s || return 0
+  local LOG; LOG="$(mktemp /tmp/smb-wizard-XXXXXX.log)"
+  (( antigo == 1 )) && converter_todas_guardiao >> "$LOG" 2>&1 || true
+  if (( ${#aberto[@]} > 0 )); then
+    perguntar_dono
+    local f
+    for f in "${aberto[@]}"; do
+      gravar_opcoes "$f" "$(trocar_permissao "$(grep -m1 '^Options=' "$f" | cut -d= -f2-)" "$MOUNT_OWNER")" >> "$LOG" 2>&1
+      remontar+=("$f")
+    done
+    sudo systemctl daemon-reload
+  fi
+  (( ${#remontar[@]} > 0 )) && remontar_montagens "${remontar[@]}" >> "$LOG" 2>&1 || true
+  for d in ${parados[@]+"${parados[@]}"}; do sudo systemctl start "$d" >> "$LOG" 2>&1 || true; done
+  echo
+  say "Feito. Situação agora:" "Done. Status now:"
+  ver_pastas
+  say "Detalhes técnicos: $LOG" "Technical details: $LOG"
+}
+
+# ── Avançado / advanced ──────────────────────────────────────────────────────
+
+mostrar_ajuda() {
+  echo "sudo smb-wizard.sh                              $(t 'assistente' 'wizard')"
+  echo "sudo smb-wizard.sh --guard-all                  $(t 'todas as montagens SMB no modo guardião' 'every SMB mount in guard mode')"
+  echo "sudo smb-wizard.sh --owner $(t '<usuario|todos>' '<user|all>    ')      $(t 'quem pode usar os arquivos' 'who may use the files')"
+  echo "sudo smb-wizard.sh --remount                    $(t 'remonta todas, parando e religando os dependentes' 'remount all, stopping and restarting dependents')"
+  echo "sudo smb-wizard.sh --install-guard              $(t 'instala ou atualiza o guardião' 'install or update the guard')"
+  echo "sudo smb-wizard.sh --version"
+  echo "$(t 'Ex.' 'E.g.'): sudo smb-wizard.sh --guard-all --owner \"\$USER\" --remount"
+}
+
+MODELO_GANCHO='#!/bin/bash
+# Roda como root toda vez que pastas da rede voltam.
+# Runs as root every time network folders come back.
+# $@ = pontos de montagem que voltaram / mount points that came back
+for m in "$@"; do
+  echo "voltou / back: $m"
+  # Ex.: [[ "$m" == /mnt/media ]] && docker restart jellyfin
+done
+exit 0'
+
+integracao_nas() {
+  while true; do
+    echo
+    say "Integração com NAS: scripts seus que rodam toda vez que as pastas voltam" \
+        "NAS integration: your own scripts that run every time the folders come back"
+    say "  Pasta: $GUARD_HOOKS" "  Folder: $GUARD_HOOKS"
+    local h n=0
+    for h in "$GUARD_HOOKS"/*; do
+      [[ -f "$h" && -x "$h" ]] || continue
+      echo "    - $(basename "$h")"; n=$((n + 1))
+    done
+    (( n == 0 )) && say "    (nenhum script ainda)" "    (no script yet)"
+    echo
+    menu_select "$(t 'Criar um script a partir do modelo' 'Create a script from the template')" \
+                "$(t 'Testar agora, com as pastas conectadas' 'Test now, with the connected folders')" \
+                "$(t 'Voltar' 'Back')"
+    case "$SELECTED_INDEX" in
+      1)
+        local nome=""
+        read -rp "$(t 'Nome do script (ex.: 50-reiniciar-jellyfin): ' 'Script name (e.g. 50-restart-jellyfin): ')" nome || true
+        nome="${nome//[^A-Za-z0-9._-]/-}"
+        [[ -n "$nome" ]] || continue
+        sudo mkdir -p "$GUARD_HOOKS"
+        if sudo test -e "$GUARD_HOOKS/$nome"; then say "Já existe." "Already exists."; continue; fi
+        printf '%s\n' "$MODELO_GANCHO" | sudo tee "$GUARD_HOOKS/$nome" > /dev/null
+        sudo chmod 755 "$GUARD_HOOKS/$nome"
+        say "Criado: $GUARD_HOOKS/$nome (edite com: sudo nano $GUARD_HOOKS/$nome)" \
+            "Created: $GUARD_HOOKS/$nome (edit with: sudo nano $GUARD_HOOKS/$nome)"
+        ;;
+      2)
+        coletar_montagens
+        local ws=() i
+        for i in "${!WHERES[@]}"; do findmnt -rn --mountpoint "${WHERES[$i]}" &>/dev/null && ws+=("${WHERES[$i]}"); done
+        (( ${#ws[@]} > 0 )) || { say "Nenhuma pasta conectada agora." "No folder connected right now."; continue; }
+        for h in "$GUARD_HOOKS"/*; do
+          [[ -f "$h" && -x "$h" ]] || continue
+          echo "==> $(basename "$h")"
+          sudo timeout 300 "$h" "${ws[@]}" || say "    (terminou com erro)" "    (ended with an error)"
+        done
+        ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+menu_avancado() {
+  while true; do
+    echo
+    say "Avançado (modo manual)" "Advanced (manual mode)"
+    menu_select \
+      "$(t 'Listar montagens (detalhes técnicos)' 'List mounts (technical details)')" \
+      "$(t 'Criar uma montagem manualmente' 'Create a mount manually')" \
+      "$(t 'Descobrir e adicionar, com todas as opções' 'Discover and add, with every option')" \
+      "$(t 'Editar uma montagem' 'Edit a mount')" \
+      "$(t 'Excluir montagens' 'Delete mounts')" \
+      "$(t 'Integração com NAS' 'NAS integration')" \
+      "$(t 'Guardião: instalar ou atualizar' 'Guard: install or update')" \
+      "$(t 'Guardião: ver o registro' 'Guard: show the log')" \
+      "$(t 'Ver as unidades geradas e as cópias de segurança' 'Show the generated units and backups')" \
+      "$(t 'Comandos de linha equivalentes' 'Equivalent command-line options')" \
+      "$(t 'Voltar' 'Back')"
+    case "$SELECTED_INDEX" in
+      1) listar_montagens ;;
+      2) relatar_docker; mostrar_recomendacoes; criar_montagem ;;
+      3) relatar_docker; mostrar_recomendacoes; criar_montagem_auto ;;
+      4) editar_montagem ;;
+      5) excluir_montagem ;;
+      6) integracao_nas ;;
+      7) echo; instalar_guardiao ;;
+      8) echo; journalctl -u "$GUARD_NAME" -n 40 --no-pager 2>/dev/null || sudo journalctl -u "$GUARD_NAME" -n 40 --no-pager || true ;;
+      9)
+        coletar_montagens
+        local f
+        for f in ${UNIT_FILES[@]+"${UNIT_FILES[@]}"}; do echo; echo "==> $f"; cat "$f"; done
+        echo
+        echo "==> /etc/smb-wizard/backup"
+        ls -1 /etc/smb-wizard/backup 2>/dev/null || say "    (nenhuma)" "    (none)"
+        ;;
+      10) echo; mostrar_ajuda ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+VERSION="2.0.0"
+
 if (( $# > 0 )); then
   CLI_GUARD=0; CLI_OWNER=""; CLI_REMOUNT=0; CLI_INSTALL=0
   while (( $# > 0 )); do
@@ -3198,15 +4542,8 @@ if (( $# > 0 )); then
       --install-guard) CLI_INSTALL=1 ;;
       --owner)         CLI_OWNER="${2:?--owner <usuario|todos>}"; shift ;;
       --remount)       CLI_REMOUNT=1 ;;
-      -h|--help)
-        echo "sudo smb-wizard.sh                              menu"
-        echo "sudo smb-wizard.sh --guard-all                  todas as montagens SMB no modo guardião / every SMB mount in guard mode"
-        echo "sudo smb-wizard.sh --owner <usuario|todos>      quem pode usar os arquivos / who may use the files"
-        echo "sudo smb-wizard.sh --remount                    remonta todas, parando e religando os dependentes / remount all"
-        echo "sudo smb-wizard.sh --install-guard              instala ou atualiza o guardião / install or update the guard"
-        echo "Ex.: sudo smb-wizard.sh --guard-all --owner \"\$USER\" --remount"
-        exit 0
-        ;;
+      -h|--help)       mostrar_ajuda; exit 0 ;;
+      -V|--version)    echo "smb-wizard $VERSION"; exit 0 ;;
       *) echo "?? $1 (--help)"; exit 2 ;;
     esac
     shift
@@ -3227,32 +4564,34 @@ fi
 # The check runs once. If something was missing, pause so it can be read before
 # the menu scrolls it away.
 verificar_dependencias || { echo; read -rp "$(msg press_enter)" _; }
-relatar_docker
-mostrar_recomendacoes
 
 while true; do
   echo
-  echo "╔══════════════════════════════════════╗"
-  printf "║  %-36s║\n" "$(msg title)"
-  printf "║  %-36s║\n" "$(msg title_by)"
-  echo "╚══════════════════════════════════════╝"
+  echo "╔══════════════════════════════════════════════╗"
+  printf "║  %-44s║\n" "smb-wizard $VERSION"
+  printf "║  %-44s║\n" "$(t 'Pastas do NAS neste computador' 'NAS folders on this computer')"
+  echo "╚══════════════════════════════════════════════╝"
   echo
-
+  linha_estado
+  echo
+  say "O que você quer fazer?" "What would you like to do?"
   menu_select \
-    "$(msg menu_list)" \
-    "$(msg menu_create)" \
-    "$(msg menu_auto)" \
-    "$(msg menu_delete)" \
-    "$(msg menu_edit)" \
-    "$(msg menu_exit)"
+    "$(t 'Conectar pastas do NAS ou de outro computador' 'Connect folders from a NAS or another computer')" \
+    "$(t 'Ver minhas pastas conectadas' 'See my connected folders')" \
+    "$(t 'Mudar uma pasta conectada' 'Change a connected folder')" \
+    "$(t 'Desconectar pastas' 'Disconnect folders')" \
+    "$(t 'Verificar e consertar' 'Check and fix')" \
+    "$(t 'Avançado (modo manual)' 'Advanced (manual mode)')" \
+    "$(t 'Sair' 'Exit')"
 
   case "$SELECTED_INDEX" in
-    1) listar_montagens ;;
-    2) criar_montagem ;;
-    3) criar_montagem_auto ;;
-    4) excluir_montagem ;;
-    5) editar_montagem ;;
-    6)
+    1) assistente_conectar ;;
+    2) ver_pastas ;;
+    3) assistente_mudar ;;
+    4) assistente_desconectar ;;
+    5) assistente_consertar ;;
+    6) menu_avancado; continue ;;
+    7)
       echo
       msg thanks_line1; echo
       msg thanks_line2; echo
@@ -3264,5 +4603,5 @@ while true; do
   esac
 
   echo
-  read -rp "$(msg press_enter)" _
+  read -rp "$(msg press_enter)" _ || true
 done
