@@ -2388,7 +2388,7 @@ SCAN_SELF_IP=""
 SCAN_PLEN=""
 SCAN_HOSTS=()
 
-# detectar_prefixo_rede -> define SCAN_PREFIX ("192.168.68"), SCAN_SELF_IP, SCAN_PLEN
+# detectar_prefixo_rede -> define SCAN_PREFIX ("192.168.1"), SCAN_SELF_IP, SCAN_PLEN
 # Define globais em vez de imprimir: chamada por substituição de comando, as
 # atribuições ficariam presas no subshell.
 # Sets globals instead of printing: called through command substitution, the

@@ -25,11 +25,15 @@ Bilingual (English / Portuguese) interactive wizard to create, list, edit and de
 - Pre-flight authentication check with `smbclient` before writing any files. Distinguishes bad credentials, unreachable host and non-existent share with distinct error messages.
 - Auth retry loop with attempt counter (3 attempts) to avoid server-side account lockout.
 - Automatic rollback if `systemctl enable --now` fails after files were already written.
-- Selectable boot behaviour: let boot continue while the share mounts in the background, or hold the boot until the remote server answers. See [Boot behaviour](#boot-behaviour).
+- Guard mode (recommended): boot never waits for the share, and a timer mounts it as soon as the server answers, remounts it if it gets stuck and brings dependent services back. See [Guard mode](#guard-mode).
+- Selectable boot behaviour: guard mode, let boot continue while the share mounts in the background, or hold the boot until the remote server answers. See [Boot behaviour](#boot-behaviour).
+- Per-user permissions: each mount belongs to one local user (`uid`/`gid`, 0660/0770) instead of being open to every process through `noperm`. See [Permissions](#permissions).
+- NAS integration: your own scripts in `/etc/smb-wizard/after-mount.d/` run every time shares come back. See [NAS integration](#nas-integration).
+- Command line for whole-machine changes: `--guard-all`, `--owner`, `--remount`, `--install-guard`. See [Command line](#command-line).
 - Optionally waits for the server's SMB port to answer before mounting, so a NAS that boots slower than the client does not leave the mount failed. See [Waiting for a slow server](#waiting-for-a-slow-server).
 - Detects Docker on startup and says what it means either way. Automatic mode condenses the whole question into one: does a container use this mount through the host filesystem? See [Containers and the mount](#containers-and-the-mount).
 - Optionally makes other services (Docker, Home Assistant, …) start only after the share is mounted, via a `RequiresMountsFor` drop-in.
-- Edit existing mounts: change credentials, SMB protocol version, boot behaviour or dependent services, with `daemon-reload` and live remount.
+- Edit existing mounts: change credentials, SMB protocol version, boot behaviour, permissions or dependent services. Changes that need a remount stop the dependent services first and start them again afterwards, so Docker is never left down.
 - Cleanup option that removes one or all mounts, with their units, credential files and empty mountpoint directories.
 
 ### Dependencies
@@ -121,23 +125,14 @@ volume lines and need `\040` in `fstab`.
 Run the script directly from GitHub, no cloning needed:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.1.2/smb-wizard.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.3.0/smb-wizard.sh)
 ```
 
 `bash <(curl ...)` (process substitution) is used instead of `curl ... | bash` so the interactive prompts and the arrow-key menu still work — the pipe form would consume stdin and break input. If you prefer to review the source before running it, use the clone-based installation below.
 
-#### Beta
-
-`v1.2.0-beta.1` adds the boot behaviour modes, the server-wait unit, automatic
-network discovery, the startup dependency check and Docker detection:
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.2.0-beta.1/smb-wizard.sh)
-```
-
-It writes real units under `/etc/systemd/system`, so try it against a test
-share first; *Delete a mount* removes everything it created. Automatic mode
-needs `smbclient`, which the startup check offers to install.
+The wizard writes real units under `/etc/systemd/system`. *Delete a mount*
+removes everything it created. Automatic mode needs `smbclient`, which the
+startup check offers to install.
 
 ### Installation
 
@@ -159,8 +154,26 @@ The interactive menu offers:
 2. Create a mount — prompts for server, share, mount point, credentials, SMB version and boot behaviour
 3. Discover and add (automatic) — scan the network, then mount several shares at once
 4. Delete a mount — remove one or all SMB mounts
-5. Edit a mount — change credentials, SMB version, boot behaviour or dependent services of an existing mount
+5. Edit a mount — change credentials, SMB version, boot behaviour, permissions or dependent services of an existing mount
 6. Exit
+
+### Command line
+
+For changes that apply to every SMB mount on the machine at once:
+
+```bash
+sudo ./smb-wizard.sh --guard-all                # every SMB mount in guard mode, without unmounting
+sudo ./smb-wizard.sh --owner <user|all>         # who may use the files (applies on the next mount)
+sudo ./smb-wizard.sh --remount                  # remount all, stopping and restarting dependent services
+sudo ./smb-wizard.sh --install-guard            # install or update the guard
+sudo ./smb-wizard.sh --help
+```
+
+They combine, in that order. A typical upgrade from an older version:
+
+```bash
+sudo ./smb-wizard.sh --guard-all --owner "$USER" --remount
+```
 
 ### Automatic mode
 
@@ -262,8 +275,9 @@ each of them:
   are started if they were down, or restarted if they were running, because a
   container keeps the dead mount it was started with. This happens once per
   round, not once per share.
-- **Hooks:** every executable in `/etc/smb-wizard/after-mount.d/` runs as root
-  after something was (re)mounted, with the mount points as arguments.
+- **NAS integration:** every executable in `/etc/smb-wizard/after-mount.d/`
+  runs as root after something was (re)mounted, with the mount points as
+  arguments. See [NAS integration](#nas-integration).
 - **Empty mount points are made immutable** (`chattr +i`), so while the share is
   away nothing can write into the local directory by mistake. *Delete a mount*
   removes the flag before `rmdir`.
@@ -280,6 +294,69 @@ sudo ./smb-wizard.sh --guard-all
 
 `sudo ./smb-wizard.sh --install-guard` rewrites the guard script and units
 (useful after updating the wizard).
+
+### Permissions
+
+Older versions mounted every share with `noperm`. With it the CIFS client checks
+nothing: `file_mode` and `dir_mode` are only for show, and every process on the
+machine, under any user, reads and writes the share with the mount's SMB
+account.
+
+New mounts ask who may use the files:
+
+- **the user who ran sudo** (default): `uid`/`gid` of that user, `forceuid`,
+  `forcegid`, `file_mode=0660`, `dir_mode=0770`, and the kernel enforces it.
+  Root still gets through;
+- **another user**, typed by name;
+- **every user**: the old `noperm` behaviour, for machines where that is really
+  wanted.
+
+*Edit a mount* shows who owns each mount. To change it, use *Edit a mount* →
+*Permissions*, or `--owner` for all mounts at once. The new options take effect
+on the next mount; *Edit* remounts safely right away, and on the command line
+add `--remount`.
+
+### Safe remount
+
+Restarting a `.mount` unit that has `RequiresMountsFor` dependents stops them
+too, and they do not come back on their own: Docker stays down. Whenever the
+wizard needs to remount (*Edit*, `--remount`), it instead:
+
+1. stops the dependent services (and `docker.socket`, so nothing restarts them
+   halfway);
+2. unmounts with `umount -l`, which never hangs on a dead share or an open file;
+3. mounts again;
+4. starts the dependent services that were running;
+5. runs the [NAS integration](#nas-integration) scripts.
+
+### NAS integration
+
+Executables in `/etc/smb-wizard/after-mount.d/` run as root every time shares
+come back: when the guard mounts or remounts something, and at the end of a
+safe remount. They receive the mount points that came back as arguments, run
+in name order, and each one has 5 minutes. A failing script does not stop the
+others. The guard creates the directory with a short README.
+
+Use it for whatever on the machine depends on the NAS and does not notice by
+itself that the share is back: reopen a browser tab or app that reads files
+from it, restart a container that is not managed through `RequiresMountsFor`,
+rescan a media library, send yourself a notification. Example,
+`/etc/smb-wizard/after-mount.d/50-media-rescan`:
+
+```bash
+#!/bin/bash
+# $@ = mount points that came back, e.g. /mnt/media
+for m in "$@"; do
+  [[ "$m" == /mnt/media ]] && docker restart jellyfin
+done
+exit 0
+```
+
+```bash
+sudo chmod 755 /etc/smb-wizard/after-mount.d/50-media-rescan
+```
+
+The output goes to the guard's journal: `journalctl -u smb-wizard-guard`.
 
 ### Waiting for a slow server
 
@@ -446,11 +523,15 @@ Wizard interativo bilíngue (português / inglês) para criar, listar, editar e 
 - Checagem prévia de autenticação com `smbclient` antes de gravar qualquer arquivo. Distingue credenciais erradas, host inacessível e share inexistente.
 - Loop de retentativa de autenticação com contador (3 tentativas) para evitar bloqueio de conta no servidor.
 - Rollback automático se `systemctl enable --now` falhar depois que os arquivos já foram escritos.
-- Comportamento no boot selecionável: deixar o boot seguir enquanto o compartilhamento monta em segundo plano, ou segurar o boot até o servidor remoto responder. Veja [Comportamento no boot](#comportamento-no-boot).
+- Modo guardião (recomendado): o boot nunca espera o compartilhamento, e um timer monta assim que o servidor responde, remonta se ele travar e religa os serviços dependentes. Veja [Modo guardião](#modo-guardião).
+- Comportamento no boot selecionável: modo guardião, deixar o boot seguir enquanto o compartilhamento monta em segundo plano, ou segurar o boot até o servidor remoto responder. Veja [Comportamento no boot](#comportamento-no-boot).
+- Permissões por usuário: cada montagem pertence a um usuário local (`uid`/`gid`, 0660/0770) em vez de ficar aberta a qualquer processo pelo `noperm`. Veja [Permissões](#permissões).
+- Integração com NAS: seus próprios scripts em `/etc/smb-wizard/after-mount.d/` rodam toda vez que os compartilhamentos voltam. Veja [Integração com NAS](#integração-com-nas).
+- Linha de comando para mudanças na máquina toda: `--guard-all`, `--owner`, `--remount`, `--install-guard`. Veja [Linha de comando](#linha-de-comando).
 - Opcionalmente aguarda a porta SMB do servidor responder antes de montar, para que um NAS que liga mais devagar que o cliente não deixe a montagem falhada. Veja [Aguardando um servidor lento](#aguardando-um-servidor-lento).
 - Detecta o Docker ao iniciar e explica o que isso significa nos dois casos. O modo automático resume a questão numa pergunta só: algum contêiner usa esta montagem pelo filesystem do host? Veja [Contêineres e a montagem](#contêineres-e-a-montagem).
 - Opcionalmente faz outros serviços (Docker, Home Assistant, …) iniciarem só depois que o compartilhamento estiver montado, via drop-in `RequiresMountsFor`.
-- Edição de montagens existentes: trocar credenciais, versão do protocolo SMB, comportamento no boot ou serviços dependentes, com `daemon-reload` e remontagem ao vivo.
+- Edição de montagens existentes: trocar credenciais, versão do protocolo SMB, comportamento no boot, permissões ou serviços dependentes. O que exige remontar para antes os serviços dependentes e os religa depois, então o Docker nunca fica parado.
 - Limpeza removendo uma ou todas as montagens, com suas unidades, arquivos de credencial e diretórios vazios.
 
 ### Dependências
@@ -543,25 +624,14 @@ do `docker-compose` e exigem `\040` no `fstab`.
 Rodar o script direto do GitHub, sem clonar:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.1.2/smb-wizard.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.3.0/smb-wizard.sh)
 ```
 
 Usamos `bash <(curl ...)` (process substitution) em vez de `curl ... | bash` para que os prompts interativos e o menu de setas continuem funcionando — a forma com pipe ocuparia o stdin e quebraria a entrada do usuário. Se preferir revisar o código antes de rodar, use a instalação por clone abaixo.
 
-#### Beta
-
-A `v1.2.0-beta.1` acrescenta os modos de comportamento no boot, a unidade de
-espera pelo servidor, a descoberta automática na rede, a checagem de
-dependências no início e a detecção do Docker:
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/rogercrocha/smb-wizard-for-linux/v1.2.0-beta.1/smb-wizard.sh)
-```
-
-Ela grava unidades de verdade em `/etc/systemd/system`, então teste primeiro
-contra um compartilhamento de teste; a opção *Excluir uma montagem* remove tudo
-que foi criado. O modo automático precisa do `smbclient`, que a checagem inicial
-oferece instalar.
+O wizard grava unidades reais em `/etc/systemd/system`. *Excluir uma
+montagem* remove tudo o que ele criou. O modo automático precisa do
+`smbclient`, que a checagem inicial oferece instalar.
 
 ### Instalação
 
@@ -583,8 +653,26 @@ O menu interativo oferece:
 2. Criar uma montagem — solicita servidor, compartilhamento, ponto de montagem, credenciais, versão SMB e comportamento no boot
 3. Descobrir e adicionar (automático) — varre a rede e monta vários compartilhamentos de uma vez
 4. Excluir uma montagem — remove uma ou todas as montagens SMB
-5. Editar uma montagem — troca credenciais, versão SMB, comportamento no boot ou serviços dependentes de uma montagem existente
+5. Editar uma montagem — troca credenciais, versão SMB, comportamento no boot, permissões ou serviços dependentes de uma montagem existente
 6. Sair
+
+### Linha de comando
+
+Para mudanças que valem para todas as montagens SMB da máquina de uma vez:
+
+```bash
+sudo ./smb-wizard.sh --guard-all                # todas no modo guardião, sem desmontar
+sudo ./smb-wizard.sh --owner <usuario|todos>    # quem pode usar os arquivos (vale na próxima montagem)
+sudo ./smb-wizard.sh --remount                  # remonta todas, parando e religando os dependentes
+sudo ./smb-wizard.sh --install-guard            # instala ou atualiza o guardião
+sudo ./smb-wizard.sh --help
+```
+
+Elas se combinam, nessa ordem. Atualização típica de uma versão anterior:
+
+```bash
+sudo ./smb-wizard.sh --guard-all --owner "$USER" --remount
+```
 
 ### Modo automático
 
@@ -692,8 +780,9 @@ Para cada uma:
   respondem, são ligados se estavam parados, ou reiniciados se estavam rodando,
   porque um contêiner fica preso à montagem morta com que foi iniciado. Isso
   acontece uma vez por rodada, não uma vez por compartilhamento.
-- **Ganchos:** todo executável em `/etc/smb-wizard/after-mount.d/` roda como root
-  depois que algo foi (re)montado, com os pontos de montagem como argumentos.
+- **Integração com NAS:** todo executável em `/etc/smb-wizard/after-mount.d/`
+  roda como root depois que algo foi (re)montado, com os pontos de montagem
+  como argumentos. Veja [Integração com NAS](#integração-com-nas).
 - **Pontos de montagem vazios ficam imutáveis** (`chattr +i`): com o
   compartilhamento fora, nada grava na pasta local por engano. *Excluir uma
   montagem* tira a marca antes do `rmdir`.
@@ -712,6 +801,71 @@ sudo ./smb-wizard.sh --guard-all
 
 `sudo ./smb-wizard.sh --install-guard` regrava o script e as unidades do guardião
 (útil depois de atualizar o wizard).
+
+### Permissões
+
+As versões anteriores montavam tudo com `noperm`. Com ele o cliente CIFS não
+confere nada: `file_mode` e `dir_mode` viram só aparência, e qualquer processo
+da máquina, de qualquer usuário, lê e grava no compartilhamento com a conta SMB
+da montagem.
+
+As montagens novas perguntam quem pode usar os arquivos:
+
+- **o usuário que rodou o sudo** (padrão): `uid`/`gid` dele, `forceuid`,
+  `forcegid`, `file_mode=0660`, `dir_mode=0770`, e o kernel confere. O root
+  continua passando;
+- **outro usuário**, digitado pelo nome;
+- **todos os usuários**: o comportamento antigo, com `noperm`, para máquinas em
+  que isso é mesmo o desejado.
+
+O *Editar uma montagem* mostra o dono de cada montagem. Para trocar, use
+*Editar uma montagem* → *Permissões*, ou `--owner` para todas de uma vez. As opções novas
+valem na próxima montagem; o *Editar* já remonta com segurança, e na linha de
+comando acrescente `--remount`.
+
+### Remontagem segura
+
+Reiniciar uma unidade `.mount` que tem dependentes por `RequiresMountsFor` para
+esses serviços junto, e eles não voltam sozinhos: o Docker fica parado. Sempre
+que o wizard precisa remontar (*Editar*, `--remount`), ele:
+
+1. para os serviços dependentes (e o `docker.socket`, para nada religá-los no
+   meio do caminho);
+2. desmonta com `umount -l`, que nunca trava com compartilhamento morto nem com
+   arquivo aberto;
+3. monta de novo;
+4. religa os serviços dependentes que estavam rodando;
+5. roda os scripts da [Integração com NAS](#integração-com-nas).
+
+### Integração com NAS
+
+Os executáveis em `/etc/smb-wizard/after-mount.d/` rodam como root toda vez que
+compartilhamentos voltam: quando o guardião monta ou remonta algo e no fim de
+uma remontagem segura. Recebem como argumentos os pontos de montagem que
+voltaram, rodam em ordem de nome e cada um tem 5 minutos. Um script que falha
+não impede os outros. O guardião cria a pasta com um README
+curto.
+
+Serve para o que na máquina depende do NAS e não percebe sozinho que o
+compartilhamento voltou: reabrir uma aba do navegador ou um aplicativo que lê
+arquivos dele, reiniciar um contêiner que não está ligado por
+`RequiresMountsFor`, reindexar uma biblioteca de mídia, mandar uma notificação
+para você. Exemplo, `/etc/smb-wizard/after-mount.d/50-media-rescan`:
+
+```bash
+#!/bin/bash
+# $@ = pontos de montagem que voltaram, ex.: /mnt/media
+for m in "$@"; do
+  [[ "$m" == /mnt/media ]] && docker restart jellyfin
+done
+exit 0
+```
+
+```bash
+sudo chmod 755 /etc/smb-wizard/after-mount.d/50-media-rescan
+```
+
+A saída vai para o journal do guardião: `journalctl -u smb-wizard-guard`.
 
 ### Aguardando um servidor lento
 
