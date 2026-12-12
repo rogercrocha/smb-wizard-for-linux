@@ -1674,6 +1674,17 @@ remontar_montagens() {
   fi
 }
 
+# gravar_opcoes <unit_file> <options>
+# Troca a linha Options= sem sed: nomes escapados pelo systemd (\x2d) têm
+# barra invertida, e o sed a interpretaria na substituição (\x2d vira "-").
+# Replaces the Options= line without sed: systemd-escaped names (\x2d) carry a
+# backslash, which sed would interpret in the replacement (\x2d becomes "-").
+gravar_opcoes() {
+  local f="$1" novo
+  novo="$(OPTS="$2" awk '/^Options=/ { print "Options=" ENVIRON["OPTS"]; next } { print }' "$f")"
+  printf '%s\n' "$novo" | sudo tee "$f" > /dev/null
+}
+
 # liberar_pasta <mountpoint>: tira o +i posto pelo guardião (para rmdir/mv).
 liberar_pasta() {
   command -v chattr &>/dev/null || return 0
@@ -3059,7 +3070,7 @@ editar_montagem() {
       perguntar_dono
       NEW_OPTS="$(trocar_permissao "$CUR_OPTS" "$MOUNT_OWNER")"
       echo "$(msg generating) $TARGET_UNIT"
-      sudo sed -i "s|^Options=.*|Options=${NEW_OPTS}|" "$TARGET_UNIT"
+      gravar_opcoes "$TARGET_UNIT" "$NEW_OPTS"
       ;;
     *)
       msg invalid_opt; echo
@@ -3173,7 +3184,7 @@ aplicar_dono_todas() {
   for f in ${UNIT_FILES[@]+"${UNIT_FILES[@]}"}; do
     opts="$(grep -m1 '^Options=' "$f" | cut -d= -f2-)"
     opts="$(trocar_permissao "$opts" "$u")"
-    sudo sed -i "s|^Options=.*|Options=${opts}|" "$f"
+    gravar_opcoes "$f" "$opts"
     echo "$(msg owner_set) $(basename "$f"): $(descrever_permissao "$opts")"
   done
   sudo systemctl daemon-reload
