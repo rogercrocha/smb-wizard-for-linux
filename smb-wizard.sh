@@ -1601,7 +1601,9 @@ perguntar_dono() {
     2)
       while true; do
         read -rp "$(msg ask_owner_user)" u
-        id -u "$u" &>/dev/null && break
+        # Só nome de usuário: o id aceitaria um número como uid ("2" viraria bin).
+        # User names only: id would take a number as a uid ("2" would become bin).
+        [[ "$u" =~ ^[a-z_][a-z0-9_.-]*$ ]] && getent passwd "$u" &>/dev/null && break
         echo "$(msg owner_unknown) $u"
       done
       MOUNT_OWNER="$u"
@@ -2881,6 +2883,7 @@ remover_selecionadas() {
 editar_montagem() {
   local PRE_UNIT="${1:-}" PRE_FIELD="${2:-}"
   coletar_montagens
+  local n=${#UNIT_FILES[@]}
 
   if [[ ${#UNIT_FILES[@]} -eq 0 ]]; then
     echo
@@ -3141,8 +3144,12 @@ editar_montagem() {
     remontar_montagens "$TARGET_UNIT"
   fi
 
-  msg unit_status; echo
-  sudo systemctl status "$UNIT_NAME" --no-pager || true
+  # Pelo assistente (campo já escolhido), sem o status técnico da unidade.
+  # From the wizard (field preselected), without the unit's technical status.
+  if [[ -z "$PRE_FIELD" ]]; then
+    msg unit_status; echo
+    sudo systemctl status "$UNIT_NAME" --no-pager || true
+  fi
 
   echo
   msg edit_done; echo
@@ -3343,6 +3350,12 @@ linha_estado() {
   return 0
 }
 
+# campo <rótulo> <valor>: alinha pelo número de caracteres, não de bytes
+# (o printf %-Ns conta bytes, e "situação" tem dois caracteres de 2 bytes).
+# campo <label> <value>: aligns by characters, not bytes (printf %-Ns counts
+# bytes, and accented labels have multi-byte characters).
+campo() { printf '      %s%*s %s\n' "$1" $(( 23 - ${#1} > 0 ? 23 - ${#1} : 0 )) '' "$2"; }
+
 ver_pastas() {
   coletar_montagens
   echo
@@ -3356,10 +3369,10 @@ ver_pastas() {
     opts="$(grep -m1 '^Options=' "${UNIT_FILES[$i]}" | cut -d= -f2-)"
     deps="$(listar_dependencias "$(basename "${UNIT_FILES[$i]}" .mount)")"
     echo "  $(share_de "${WHATS[$i]}"), $(t 'do' 'from') $(servidor_de "${WHATS[$i]}")"
-    printf '      %-24s %s\n' "$(t 'aparece em:' 'shows up at:')" "${WHERES[$i]}"
-    printf '      %-24s %s\n' "$(t 'situação:' 'status:')" "$ESTADO_TXT"
-    printf '      %-24s %s\n' "$(t 'quem pode abrir:' 'who may open it:')" "$(quem_abre "$opts")"
-    [[ -n "$deps" ]] && printf '      %-24s %s\n' "$(t 'programas que esperam:' 'programs that wait:')" "$deps"
+    campo "$(t 'aparece em:' 'shows up at:')" "${WHERES[$i]}"
+    campo "$(t 'situação:' 'status:')" "$ESTADO_TXT"
+    campo "$(t 'quem pode abrir:' 'who may open it:')" "$(quem_abre "$opts")"
+    [[ -n "$deps" ]] && campo "$(t 'programas que esperam:' 'programs that wait:')" "$deps"
     if (( $(unit_boot_mode "${UNIT_FILES[$i]}") != 4 )); then
       echo "      $(t 'aviso: conectada do jeito antigo, que pode segurar o boot' 'note: connected the old way, which can hold up boot')"
     fi
@@ -3722,8 +3735,12 @@ investigar_vizinhos() {
 # tela_nao_achou -> mostra as causas prováveis, da mais provável para a menos
 tela_nao_achou() {
   echo
-  say "Não encontrei nenhum NAS ou computador compartilhando pastas na sua rede." \
-      "I found no NAS or computer sharing folders on your network."
+  if [[ "${1:-}" == "fora_da_lista" ]]; then
+    say "Vamos ver por que o seu não aparece." "Let's see why yours does not show up."
+  else
+    say "Não encontrei nenhum NAS ou computador compartilhando pastas na sua rede." \
+        "I found no NAS or computer sharing folders on your network."
+  fi
   if [[ -z "$SCAN_PREFIX" ]]; then
     echo
     say "Este computador não está conectado a nenhuma rede. Confira o cabo ou o Wi-Fi." \
@@ -3993,7 +4010,7 @@ encontrar_servidor() {
       fi
     fi
 
-    tela_nao_achou
+    if (( ${#SCAN_HOSTS[@]} > 0 )); then tela_nao_achou fora_da_lista; else tela_nao_achou; fi
     echo
     menu_select "$(t 'Esperar o NAS ligar' 'Wait for the NAS to start')" \
                 "$(t 'Procurar de novo, com mais tempo' 'Search again, more slowly')" \
@@ -4283,7 +4300,7 @@ trocar_senha() {
   done
   {
     printf 'username=%s\npassword=%s\n' "$usuario" "$senha"
-    [[ -n "$dominio" ]] && printf 'domain=%s\n' "$dominio"
+    if [[ -n "$dominio" ]]; then printf 'domain=%s\n' "$dominio"; fi
   } | sudo tee "$cred" > /dev/null
   sudo chmod 600 "$cred"
   remontar_montagens "$f" > /dev/null 2>&1 || true
