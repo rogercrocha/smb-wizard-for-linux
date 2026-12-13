@@ -8,11 +8,91 @@ set -euo pipefail
 UNIT_DIR="/etc/systemd/system"
 
 # ╔══════════════════════════════════════════════════════════════╗
+# ║  APARÊNCIA / LOOK                                            ║
+# ╚══════════════════════════════════════════════════════════════╝
+#
+# Só terminal, sem interface gráfica: roda igual em qualquer distribuição, por
+# SSH e no modo console do Steam Deck. Cores só num terminal de verdade e sem
+# NO_COLOR (https://no-color.org); símbolos Unicode só com locale UTF-8.
+# Terminal only, no GUI: it runs the same on any distribution, over SSH and in
+# the Steam Deck's console mode. Colours only on a real terminal without
+# NO_COLOR; Unicode symbols only with a UTF-8 locale.
+
+C_0="" C_B="" C_D="" C_CIANO="" C_VERDE="" C_AMAR="" C_VERM="" C_SEL=$'\e[7m'
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb ]]; then
+  C_0=$'\e[0m'; C_B=$'\e[1m'; C_D=$'\e[2m'
+  C_CIANO=$'\e[36m'; C_VERDE=$'\e[32m'; C_AMAR=$'\e[33m'; C_VERM=$'\e[31m'
+  C_SEL=$'\e[1;30;46m'
+fi
+[[ -t 1 ]] || C_SEL=""
+_loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+if [[ "$(locale charmap 2>/dev/null)" == "UTF-8" || "${_loc,,}" == *utf-8* || "${_loc,,}" == *utf8* ]]; then
+  S_OK="✔" S_ERRO="✘" S_AVISO="!" S_SETA="›" S_LINHA="─"
+else
+  S_OK="+" S_ERRO="x" S_AVISO="!" S_SETA=">" S_LINHA="-"
+fi
+
+# linha_ok | linha_erro | linha_aviso <texto>: uma linha com símbolo e cor
+linha_ok()    { printf '  %s%s%s %s\n' "$C_VERDE$C_B" "$S_OK" "$C_0" "$*"; }
+linha_erro()  { printf '  %s%s%s %s\n' "$C_VERM$C_B" "$S_ERRO" "$C_0" "$*"; }
+linha_aviso() { printf '  %s%s%s %s\n' "$C_AMAR$C_B" "$S_AVISO" "$C_0" "$*"; }
+# comando_txt <comando>: um comando para a pessoa copiar, destacado
+comando_txt() { printf '      %s%s%s\n' "$C_CIANO" "$*" "$C_0"; }
+
+# secao <título>: título de etapa com um traço até a largura da tela
+secao() {
+  if (( TELA_ALT == 1 )); then
+    tela "${TRILHA:+$TRILHA $S_SETA }$1"
+    return
+  fi
+  local larg traco="" i
+  larg="$(tput cols 2>/dev/null || echo 60)"; (( larg > 70 )) && larg=70
+  for (( i = ${#1} + 4; i < larg; i++ )); do traco+="$S_LINHA"; done
+  echo
+  printf '%s%s %s %s%s\n' "$C_CIANO$C_B" "$S_LINHA" "$1" "$traco" "$C_0"
+}
+
+# gravar_credencial <arquivo> <usuário> <senha> [domínio]
+# O arquivo nasce vazio com 0600 e dono root, e só então recebe a senha: em
+# nenhum instante ela fica legível por outro usuário, nem se o arquivo tiver
+# sumido ou estiver com outra permissão. A senha vai pelo printf embutido do
+# bash, que não aparece na lista de processos.
+# The file is created empty, 0600 and owned by root, and only then gets the
+# password: at no moment can another user read it, even if the file was gone or
+# had other permissions. The password goes through bash's builtin printf, which
+# does not show up in the process list.
+gravar_credencial() {
+  local f="$1" u="$2" p="$3" d="${4:-}"
+  sudo install -m 600 -o root -g root /dev/null "$f"
+  {
+    printf 'username=%s\npassword=%s\n' "$u" "$p"
+    if [[ -n "$d" ]]; then printf 'domain=%s\n' "$d"; fi
+  } | sudo tee "$f" > /dev/null
+}
+
+# ╔══════════════════════════════════════════════════════════════╗
 # ║  DETECÇÃO DE IDIOMA / LANGUAGE DETECTION                     ║
 # ╚══════════════════════════════════════════════════════════════╝
 
 detect_lang() {
-  local lang="${LANG:-${LANGUAGE:-${LC_ALL:-}}}"
+  local lang="${LC_ALL:-${LANG:-${LANGUAGE:-}}}" pid linha
+  # Com sudo, o LANG de quem chamou costuma ficar para trás (env_reset). Busca
+  # o idioma nos processos acima (o shell de quem rodou o sudo) e, por fim, no
+  # idioma do sistema.
+  # Under sudo the caller's LANG is usually dropped (env_reset). Look for it in
+  # the processes above (the shell of whoever ran sudo) and, last, in the
+  # system language.
+  if [[ -z "$lang" || "$lang" == C || "$lang" == C.* || "$lang" == POSIX ]] && [[ -n "${SUDO_USER:-}" ]]; then
+    pid=$PPID
+    while [[ -n "$pid" && "$pid" -gt 1 ]]; do
+      linha="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -m1 -E '^(LC_ALL|LANG)=.' || true)"
+      if [[ -n "$linha" ]]; then lang="${linha#*=}"; break; fi
+      pid="$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null)"
+    done
+  fi
+  if [[ -z "$lang" || "$lang" == C || "$lang" == C.* || "$lang" == POSIX ]]; then
+    lang="$(grep -m1 -oP '^LANG=\K.*' /etc/default/locale /etc/locale.conf 2>/dev/null | head -n1 | cut -d: -f2- | tr -d '"')"
+  fi
   lang="${lang,,}"
   if [[ "$lang" == pt* ]]; then
     echo "pt"
@@ -267,7 +347,7 @@ msg_pt() {
     migrate_none)    echo "Nenhuma montagem SMB encontrada." ;;
     migrate_done)    echo "Pronto. As montagens ativas continuam montadas; o novo modo vale a partir de agora e no próximo boot." ;;
     need_root)       echo "ERRO: rode com sudo." ;;
-    owner_q)         echo "Quem pode usar os arquivos desta montagem nesta máquina?" ;;
+    owner_q)         echo "Quem pode usar os arquivos desta montagem nesta máquina? (usuário deste computador, não o do NAS)" ;;
     owner_opt_me)    echo "Só o usuário" ;;
     owner_opt_me2)   echo "(e o root; recomendado)" ;;
     owner_opt_other) echo "Outro usuário" ;;
@@ -532,7 +612,7 @@ msg_en() {
     migrate_none)    echo "No SMB mounts found." ;;
     migrate_done)    echo "Done. Active mounts stay mounted; the new mode applies from now on and at next boot." ;;
     need_root)       echo "ERROR: run with sudo." ;;
-    owner_q)         echo "Who may use this mount's files on this machine?" ;;
+    owner_q)         echo "Who may use this mount's files on this machine? (a user of this computer, not the NAS's)" ;;
     owner_opt_me)    echo "Only user" ;;
     owner_opt_me2)   echo "(and root; recommended)" ;;
     owner_opt_other) echo "Another user" ;;
@@ -852,7 +932,7 @@ menu_select() {
     for idx in "${!options[@]}"; do
       tput el 2>/dev/null || true
       if (( idx == selected )); then
-        printf "\e[7m  > %d) %s  \e[0m\n" "$((idx+1))" "${options[$idx]}"
+        printf "%s  %s %d) %s  \e[0m\n" "$C_SEL" "$S_SETA" "$((idx+1))" "${options[$idx]}"
       else
         printf "    %d) %s\n" "$((idx+1))" "${options[$idx]}"
       fi
@@ -928,10 +1008,11 @@ menu_multiselect() {
   (( n == 0 )) && return
 
   # MULTISELECT_PRESELECTED: rótulos já marcados ao abrir o menu.
-  # MULTISELECT_PRESELECTED: labels that start out checked.
+  # MULTISELECT_PRESELECTED: labels that start out checked ("*" = all).
   local pre
   for ((i = 0; i < n; i++)); do
     marks[i]=0
+    [[ "${MULTISELECT_PRESELECTED:-}" == "*" ]] && { marks[i]=1; continue; }
     for pre in ${MULTISELECT_PRESELECTED:-}; do
       if [[ "$pre" == "${options[$i]}" ]]; then marks[i]=1; break; fi
     done
@@ -1077,11 +1158,45 @@ status_unidade() {
 #          and user services (linger) do not start.
 
 GUARD_MARK="# smb-wizard: guard"
+# Modo 5 - sob demanda (automount): a unidade .automount fica de pé e a
+#          montagem só acontece quando alguém abre a pasta; depois de 10 min sem
+#          uso ela se desfaz sozinha. Para notebook e Steam Deck, que saem da
+#          rede de casa: fora dela nada fica tentando nem travado.
+# Mode 5 - on demand (automount): the .automount unit stays up and the share is
+#          only mounted when someone opens the folder; after 10 idle minutes it
+#          lets go by itself. For laptops and the Steam Deck, which leave the
+#          home network: away from it nothing keeps retrying or hangs.
+AUTO_MARK="# smb-wizard: automount"
+# Toda unidade gerada leva a versão que a criou, para uma atualização futura
+# saber de onde cada pasta veio sem adivinhar.
+# Every generated unit carries the version that made it, so a future upgrade
+# knows where each folder came from without guessing.
+REPO_URL="https://github.com/rogercrocha/smb-wizard-for-linux"
 
-# unit_boot_mode <unit_file> -> 1 | 2 | 3 | 4
+# cabecalho_unidade: as duas linhas de comentário que abrem toda unidade gerada.
+# A detecção olha o endereço e o "Ver.:", que não mudam com o idioma.
+# cabecalho_unidade: the two comment lines at the top of every generated unit.
+# Detection looks at the address and "Ver.:", which do not change with language.
+cabecalho_unidade() {
+  printf '# %s %s\n# Ver.: %s\n' "$(t 'Montagem feita pelo' 'Mount made by')" "$REPO_URL" "$VERSION"
+}
+
+# versao_unidade <unit_file> -> versão que escreveu a unidade, ou vazio
+versao_unidade() {
+  grep -qF "$REPO_URL" "$1" 2>/dev/null || return 0
+  grep -m1 -oP '^# Ver\.: \K[0-9][0-9A-Za-z.+-]*' "$1" 2>/dev/null || true
+}
+AUTO_IDLE=600
+
+# automount_de <unit_file .mount> -> caminho da unidade .automount irmã
+automount_de() { echo "${1%.mount}.automount"; }
+
+# unit_boot_mode <unit_file> -> 1 | 2 | 3 | 4 | 5
 unit_boot_mode() {
   local f="$1"
-  if grep -qxF "$GUARD_MARK" "$f" 2>/dev/null; then
+  if grep -qxF "$AUTO_MARK" "$f" 2>/dev/null; then
+    echo 5
+  elif grep -qxF "$GUARD_MARK" "$f" 2>/dev/null; then
     echo 4
   elif grep -q '^RequiredBy=remote-fs.target' "$f" 2>/dev/null; then
     echo 3
@@ -1099,6 +1214,7 @@ boot_mode_label() {
     2) label="$(msg boot_mode_wait)" ;;
     3) label="$(msg boot_mode_require)" ;;
     4) label="$(msg boot_mode_guard)" ;;
+    5) label="$(t 'sob demanda (conecta quando a pasta é aberta)' 'on demand (connects when the folder is opened)')" ;;
     *) label="$(msg boot_mode_nowait)" ;;
   esac
   if [[ -n "${2:-}" ]]; then
@@ -1171,6 +1287,14 @@ After=$wait_unit"
   fi
 
   case "$mode" in
+    5)
+      deps="$AUTO_MARK
+Wants=network-online.target
+After=network-online.target"
+      opts="${opts},nofail"
+      [[ "$opts" == *echo_interval=* ]] || opts="${opts},echo_interval=10"
+      install_line=""
+      ;;
     4)
       # Wants em vez de Requires: sem rede a tentativa falha e o guardião repete.
       # Wants instead of Requires: with no network the attempt fails and the guard retries.
@@ -1199,6 +1323,7 @@ Before=remote-fs.target"
   esac
 
   sudo tee "$unit_file" > /dev/null <<EOF
+$(cabecalho_unidade)
 [Unit]
 Description=$desc
 ${deps}
@@ -1209,12 +1334,75 @@ Where=$where
 Type=cifs
 Options=$opts
 TimeoutSec=$tmo
-
-[Install]
-$install_line
+$( [[ -n "$install_line" ]] && printf '\n[Install]\n%s' "$install_line" )
 EOF
   sudo chown root:root "$unit_file"
   sudo chmod 644 "$unit_file"
+
+  # A .automount acompanha o modo 5 e sai nos outros.
+  # The .automount goes with mode 5 and leaves with the others.
+  local auto; auto="$(automount_de "$unit_file")"
+  if (( mode == 5 )); then
+    sudo tee "$auto" > /dev/null <<EOF
+$(cabecalho_unidade)
+[Unit]
+Description=Automount $desc
+$AUTO_MARK
+
+[Automount]
+Where=$where
+TimeoutIdleSec=$AUTO_IDLE
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    sudo chown root:root "$auto"
+    sudo chmod 644 "$auto"
+  elif [[ -f "$auto" ]]; then
+    sudo systemctl disable --now "$(basename "$auto")" &>/dev/null || true
+    sudo rm -f "$auto"
+  fi
+}
+
+# ligar_unidade <unit_file .mount>
+# Liga a montagem do jeito do modo dela. No modo 5, se a pasta já estiver
+# montada, para a montagem antes de ligar a .automount (o systemd recusa
+# automount sobre um ponto já montado), parando e religando os serviços que
+# dependem dela; depois abre a pasta uma vez para conferir que monta.
+# Enables the mount the way its mode wants. In mode 5, if the folder is already
+# mounted, stops the mount before starting the .automount (systemd refuses an
+# automount over a path that is already mounted), stopping and restarting the
+# services that depend on it; then opens the folder once to check it mounts.
+ligar_unidade() {
+  local f="$1" unit auto where dep parados=()
+  unit="$(basename "$f")"
+  if (( $(unit_boot_mode "$f") != 5 )); then
+    sudo systemctl enable --now "$unit"
+    return
+  fi
+  auto="$(basename "$(automount_de "$f")")"
+  where="$(grep -m1 '^Where=' "$f" | cut -d= -f2-)"
+  sudo systemctl disable "$unit" &>/dev/null || true
+  if findmnt -rn -t cifs --mountpoint "$where" &>/dev/null; then
+    for dep in $(listar_dependencias "${unit%.mount}"); do
+      systemctl is-active -q "$dep" || continue
+      [[ "$dep" == "docker.service" ]] && sudo systemctl stop docker.socket 2>/dev/null
+      sudo systemctl stop "$dep" || true
+      parados+=("$dep")
+    done
+    sudo systemctl stop "$unit" || sudo umount -l "$where" || true
+  fi
+  sudo systemctl reset-failed "$unit" "$auto" 2>/dev/null || true
+  sudo systemctl enable "$auto" &>/dev/null || true
+  sudo systemctl restart "$auto" || return 1
+  local rc=0
+  timeout 40 ls "$where" > /dev/null 2>&1 || rc=1
+  findmnt -rn -t cifs --mountpoint "$where" &>/dev/null || rc=1
+  for dep in ${parados[@]+"${parados[@]}"}; do
+    sudo systemctl reset-failed "$dep" 2>/dev/null || true
+    sudo systemctl start "$dep" || true
+  done
+  return "$rc"
 }
 
 # ── Espera pelo servidor / server wait ───────────────────────────────────────
@@ -1646,10 +1834,10 @@ remontar_montagens() {
   for f in "$@"; do
     unit="$(basename "$f")"
     where="$(grep -m1 '^Where=' "$f" | cut -d= -f2-)"
-    if findmnt -rn --mountpoint "$where" &>/dev/null; then
+    if findmnt -rn -t cifs --mountpoint "$where" &>/dev/null; then
       sudo umount -l "$where" || true
       for i in 1 2 3 4 5 6 7 8 9 10; do
-        findmnt -rn --mountpoint "$where" &>/dev/null || break
+        findmnt -rn -t cifs --mountpoint "$where" &>/dev/null || break
         sleep 0.5
       done
     fi
@@ -1990,6 +2178,7 @@ escolher_modo_boot() {
     "$(msg boot_opt_nowait)"
     "$(msg boot_opt_wait)"
     "$(msg boot_opt_require)"
+    "$(t 'Sob demanda: conecta só quando a pasta é aberta (notebook, Steam Deck, quem sai de casa)' 'On demand: connects only when the folder is opened (laptop, Steam Deck, anything that leaves home)')"
   )
   [[ -n "${1:-}" ]] && labels+=("$(msg cancel)")
   menu_select "${labels[@]}"
@@ -1998,6 +2187,7 @@ escolher_modo_boot() {
     2) BOOT_MODE=1 ;;
     3) BOOT_MODE=2 ;;
     4) BOOT_MODE=3 ;;
+    5) BOOT_MODE=5 ;;
     *) BOOT_MODE=0 ;;
   esac
 }
@@ -2014,11 +2204,22 @@ perguntar_opcoes_boot() {
   WAIT_DEADLINE=0
   (( BOOT_MODE > 1 )) || return 0
 
-  if (( BOOT_MODE == 4 )); then
+  if (( BOOT_MODE == 5 )); then
+    echo
+    say "A pasta conecta na primeira vez que alguém a abrir e se solta depois de 10 minutos sem uso. Fora de casa, abrir a pasta só demora alguns segundos e dá erro, sem travar nada." \
+        "The folder connects the first time someone opens it and lets go after 10 idle minutes. Away from home, opening it just takes a few seconds and fails, without hanging anything."
+    # Sem serviços dependentes: um Requires= na montagem faria o serviço falhar
+    # toda vez que o computador estivesse fora de casa.
+    # No dependent services: a Requires= on the mount would make the service
+    # fail every time the computer is away from home.
+    return 0
+  elif (( BOOT_MODE == 4 )); then
     echo
     msg guard_hint1
     msg guard_hint2
     msg guard_hint3
+  fi
+  if (( BOOT_MODE == 4 )); then
     if [[ "$fluxo" == "auto" ]]; then
       perguntar_dependencias_simples
     else
@@ -2141,13 +2342,8 @@ provisionar_montagem() {
     cred_opt="guest"
   else
     echo "$(msg creating_cred) $cred_file"
-    sudo touch "$cred_file"
-    sudo chown root:root "$cred_file"
-    sudo chmod 600 "$cred_file"
     msg writing_cred; echo
-    printf 'username=%s\npassword=%s\n' "$username" "$password" \
-      | sudo tee "$cred_file" > /dev/null
-    [[ -n "$domain" ]] && printf 'domain=%s\n' "$domain" | sudo tee -a "$cred_file" > /dev/null
+    gravar_credencial "$cred_file" "$username" "$password" "$domain"
   fi
 
   if (( wait_deadline > 0 )); then
@@ -2179,7 +2375,7 @@ provisionar_montagem() {
   sudo systemctl daemon-reload
 
   echo "$(msg enabling) ${unit_name}.mount"
-  if ! sudo systemctl enable --now "${unit_name}.mount"; then
+  if ! ligar_unidade "$unit_file"; then
     echo
     msg enable_failed; echo
     sudo systemctl status "${unit_name}.mount" --no-pager || true
@@ -2194,7 +2390,8 @@ provisionar_montagem() {
     if [[ "$rollback" == "y" || "$rollback" == "Y" ]]; then
       msg rollback_doing; echo
       sudo systemctl disable "${unit_name}.mount" 2>/dev/null || true
-      sudo rm -f "$unit_file" "$cred_file"
+      sudo systemctl disable --now "${unit_name}.automount" 2>/dev/null || true
+      sudo rm -f "$unit_file" "$cred_file" "$(automount_de "$unit_file")"
       [[ -n "$wait_unit" ]] && remover_unidade_espera "$unit_name" > /dev/null
       sudo systemctl daemon-reload
       sudo systemctl reset-failed "${unit_name}.mount" 2>/dev/null || true
@@ -2386,7 +2583,12 @@ criar_montagem() {
     || return
 
   echo
-  msg success; echo
+  linha_ok "$(msg success)"
+  anotar "$(linha_ok "$(t "Criada: //$SERVER/$SHARE em $MOUNTPOINT" "Created: //$SERVER/$SHARE at $MOUNTPOINT")")"
+  if [[ -z "$(timeout 40 find "$MOUNTPOINT" -mindepth 1 -maxdepth 1 2>/dev/null | head -n 1)" ]]; then
+    diagnosticar_vazia "$SERVER" "$SHARE" "$USERNAME" "$PASSWORD" "$DOMAIN"
+  fi
+  como_conferir "$(unidade_de "$MOUNTPOINT")"
 }
 
 # ╔══════════════════════════════════════════════════════════════╗
@@ -2479,7 +2681,19 @@ listar_shares() {
   [[ -n "$domain" ]] && args+=(-W "$domain")
 
   SHARE_LIST=(); SHARE_COMMENTS=(); LIST_OUTPUT=""
-  out="$(PASSWD="$pass" timeout 20 smbclient "${args[@]}" 2>&1)" || rc=$?
+  out="$(PASSWD="$pass" timeout 20 smbclient "${args[@]}" ${SMBC_EXTRA[@]+"${SMBC_EXTRA[@]}"} 2>&1)" || rc=$?
+  # Aparelho antigo que só fala SMB 1.0: o smbclient atual recusa por padrão.
+  # Tenta de novo aceitando o 1.0 e, se der certo, lembra para o resto.
+  # Old device that only speaks SMB 1.0: today's smbclient refuses it by
+  # default. Try again allowing 1.0 and, if it works, remember it.
+  if (( rc != 0 && ${#SMBC_EXTRA[@]} == 0 )) && smb1_suspeito "$out"; then
+    local out1="" rc1=0
+    out1="$(PASSWD="$pass" timeout 20 smbclient "${args[@]}" --option='client min protocol=NT1' 2>&1)" || rc1=$?
+    if (( rc1 == 0 )); then
+      SMBC_EXTRA=(--option='client min protocol=NT1'); SMB1_SERVIDOR=1
+      out="$out1"; rc=0
+    fi
+  fi
   LIST_OUTPUT="$out"
   (( rc != 0 )) && return 1
 
@@ -2497,6 +2711,121 @@ listar_shares() {
 
   (( ${#SHARE_LIST[@]} > 0 )) || return 2
   return 0
+}
+
+SMBC_EXTRA=()
+SMB1_SERVIDOR=0
+VERSAO_ESCOLHIDA=""
+VERSAO_OK=""
+
+# smb1_suspeito <saída do smbclient> -> 0 se o erro é de versão do protocolo
+smb1_suspeito() {
+  [[ "$1" == *"protocol negotiation failed"* || "$1" == *NT_STATUS_INVALID_NETWORK_RESPONSE* \
+     || "$1" == *NT_STATUS_NOT_SUPPORTED* ]]
+}
+
+# erro_de_versao <texto> -> 0 se a montagem falhou pela versão do SMB, não
+# pela senha: error(95) "Operation not supported" e error(112) "Host is down"
+# são o que o kernel diz quando o aparelho não fala a versão pedida.
+# erro_de_versao <text> -> 0 if the mount failed over the SMB version, not the
+# password: error(95) and error(112) are what the kernel says when the device
+# does not speak the requested version.
+erro_de_versao() {
+  [[ "$1" == *"error(95)"* || "$1" == *"error(112)"* || "$1" == *"Operation not supported"* \
+     || "$1" == *"Host is down"* ]]
+}
+
+# testar_versoes <servidor> <share> <usuário|""> <senha> <domínio> -> VERSAO_OK
+# Monta numa pasta temporária com cada versão, da mais nova à mais velha, e
+# para na primeira que funcionar. Só é chamada quando o erro foi de versão:
+# com senha errada, cada tentativa contaria como login errado no NAS.
+# Mounts on a temporary folder with each version, newest first, and stops at
+# the first that works. Only called when the error was about the version: with
+# a wrong password each try would count as a failed login on the NAS.
+testar_versoes() {
+  local srv="$1" sh="$2" u="$3" p="$4" d="$5" dir cred="" auth v
+  VERSAO_OK=""
+  dir="$(sudo mktemp -d /run/smb-wizard-teste-XXXXXX)" || return 1
+  if [[ -n "$u" ]]; then
+    cred="$dir.cred"
+    gravar_credencial "$cred" "$u" "$p" "$d"
+    auth="credentials=$cred"
+  else
+    auth="guest"
+  fi
+  for v in 3.1.1 3.0 2.1 2.0 1.0; do
+    if sudo timeout 25 mount -t cifs "//$srv/$sh" "$dir" -o "$auth,vers=$v" &>/dev/null; then
+      VERSAO_OK="$v"
+      sudo umount "$dir" 2>/dev/null || sudo umount -l "$dir" 2>/dev/null || true
+      break
+    fi
+  done
+  sudo rmdir "$dir" 2>/dev/null || true
+  [[ -n "$cred" ]] && sudo rm -f "$cred"
+  [[ -n "$VERSAO_OK" ]]
+}
+
+# aceitar_smb1 -> 0 se a pessoa aceitou conectar com o SMB 1.0
+aceitar_smb1() {
+  echo
+  linha_aviso "$(t 'Este aparelho só funciona com a versão 1.0 do SMB.' 'This device only works with SMB version 1.0.')"
+  say "    Ela é antiga e não tem as proteções de hoje (foi a porta do vírus WannaCry, em 2017)." \
+      "    It is old and lacks today's protections (it was the door for the WannaCry virus, in 2017)."
+  say "    O melhor é ligar o SMB2 ou SMB3 no painel do aparelho, se ele tiver essa opção." \
+      "    Best is to turn on SMB2 or SMB3 in the device's admin page, if it has that option."
+  sim_nao "Conectar assim mesmo com o SMB 1.0?" "Connect with SMB 1.0 anyway?" n
+}
+
+# diagnosticar_vazia <servidor> <share> <usuário|""> <senha> <domínio>
+# A pasta conectou e abriu vazia. Pergunta ao próprio NAS o que ele mostra ali
+# para o mesmo usuário e explica o motivo provável, em vez de só dizer sucesso.
+# The folder connected and opened empty. Asks the NAS itself what it shows there
+# for the same user and explains the likely reason, instead of just "success".
+diagnosticar_vazia() {
+  local srv="$1" sh="$2" u="$3" p="$4" d="$5" out="" n auth=(-N)
+  if [[ -n "$u" ]]; then auth=(-U "$u"); [[ -n "$d" ]] && auth+=(-W "$d"); fi
+  if command -v smbclient &>/dev/null; then
+    out="$(PASSWD="$p" timeout 20 smbclient "//$srv/$sh" "${auth[@]}" ${SMBC_EXTRA[@]+"${SMBC_EXTRA[@]}"} -c ls 2>&1 || true)"
+  fi
+  n="$(awk '/^  / && $1 != "." && $1 != ".." { k++ } END { print k + 0 }' <<< "$out")"
+  if [[ "$out" == *NT_STATUS_ACCESS_DENIED* ]]; then
+    linha_aviso "$(t "$sh abriu vazia: no NAS, $( [[ -n "$u" ]] && echo "o usuário $u" || echo 'o visitante') não tem permissão de leitura nela." \
+                     "$sh opened empty: on the NAS, $( [[ -n "$u" ]] && echo "user $u" || echo 'the guest') has no read permission on it.")"
+    say "      No painel do NAS, dê permissão de leitura nesta pasta (no Synology: Painel de Controle > Pasta compartilhada > Editar > Permissões)." \
+        "      In the NAS's admin page, give read permission on this folder (on Synology: Control Panel > Shared Folder > Edit > Permissions)."
+  elif (( n > 0 )); then
+    linha_aviso "$(t "$sh abriu vazia aqui, mas o NAS mostra $n itens nela." "$sh opened empty here, but the NAS shows $n items in it.")"
+    say "      Use \"Verificar e consertar\" para reconectar. Se continuar vazia, confira as permissões das subpastas no NAS." \
+        "      Use \"Check and fix\" to reconnect. If it stays empty, check the subfolders' permissions on the NAS."
+  else
+    linha_aviso "$(t "$sh abriu vazia." "$sh opened empty.")"
+    say "      O NAS também não mostra nada nela. Ou a pasta está mesmo vazia, ou $( [[ -n "$u" ]] && echo "o usuário $u" || echo 'o visitante') não enxerga o que há dentro." \
+        "      The NAS shows nothing in it either. Either the folder really is empty, or $( [[ -n "$u" ]] && echo "user $u" || echo 'the guest') cannot see what is inside."
+    say "      Se você esperava arquivos aí: confira se é a pasta certa e, no painel do NAS, as permissões de leitura desse usuário nela." \
+        "      If you expected files there: check it is the right folder and, in the NAS's admin page, that user's read permissions on it."
+  fi
+}
+
+# como_conferir <unit_file .mount> ...: o comando real para ver cada pasta
+# depois, com o nome da unidade escrito por extenso e entre aspas simples (os
+# nomes escapados pelo systemd têm barra invertida, como \x2d). Nada de
+# variável do terminal, que some quando ele fecha.
+# como_conferir <unit_file .mount> ...: the real command to check each folder
+# later, with the unit name spelled out in single quotes (systemd-escaped names
+# carry backslashes, like \x2d). No shell variables, which vanish on close.
+como_conferir() {
+  local f u
+  (( $# > 0 )) || return 0
+  echo
+  say "Para conferir depois, num terminal:" "To check later, in a terminal:"
+  for f in "$@"; do
+    u="$(basename "$f")"
+    (( $(unit_boot_mode "$f") == 5 )) && u="$(basename "$(automount_de "$f")")"
+    comando_txt "systemctl status '$u'"
+    anotar "$(comando_txt "systemctl status '$u'")"
+  done
+  say "  Ou abra o smb-wizard de novo e escolha \"Ver minhas pastas conectadas\"." \
+      "  Or open smb-wizard again and choose \"See my connected folders\"."
 }
 
 # nome_pasta <share> -> nome de diretório seguro em minúsculas
@@ -2708,7 +3037,7 @@ criar_montagem_auto() {
     verificar_wait_online
   fi
 
-  local ok=0 total=${#chosen[@]}
+  local ok=0 total=${#chosen[@]} feitas=()
   for i in "${!chosen[@]}"; do
     sh="${chosen[$i]}"
     mp="${mps[$i]}"
@@ -2723,11 +3052,14 @@ criar_montagem_auto() {
          "$SERVER" "$sh" "$mp" "$USERNAME" "$PASSWORD" "$DOMAIN" \
          "$SMB_VERSION" "$BOOT_MODE" "$MOUNT_TIMEOUT" "$WAIT_DEADLINE" "$DEP_SERVICES"; then
       ok=$((ok + 1))
+      feitas+=("$(unidade_de "$mp")")
     fi
   done
 
   echo
   echo "$(msg auto_done) $ok/$total"
+  anotar "$(linha_ok "$(msg auto_done) $ok/$total")"
+  como_conferir ${feitas[@]+"${feitas[@]}"}
 }
 
 # ╔══════════════════════════════════════════════════════════════╗
@@ -2808,6 +3140,8 @@ excluir_montagem() {
   [[ "$CONFIRM" == "y" || "$CONFIRM" == "Y" ]] || { msg aborted; echo; return; }
 
   remover_selecionadas
+  local w
+  for w in "${SELECTED_WHERES[@]}"; do anotar "$(linha_ok "$(t "Removida: $w" "Removed: $w")")"; done
 }
 
 # remover_selecionadas: apaga o que está em SELECTED_UNITS, SELECTED_WHERES e
@@ -2815,7 +3149,37 @@ excluir_montagem() {
 # remover_selecionadas: deletes what is in SELECTED_UNITS, SELECTED_WHERES and
 # SELECTED_CREDS. The caller has already confirmed.
 remover_selecionadas() {
-  local mountpoint unit_file cred_file UNIT_NAME
+  local mountpoint unit_file cred_file UNIT_NAME auto dep ativos=()
+  # Os serviços que dependem das pastas (ex.: Docker) deixam de depender ANTES
+  # de desmontar: com o RequiresMountsFor ainda lá, parar a montagem pararia o
+  # Docker e todos os contêineres junto. No fim, o que estava ligado e caiu
+  # mesmo assim é religado.
+  # Dependent services (e.g. Docker) stop depending on the folders BEFORE the
+  # unmount: with RequiresMountsFor still in place, stopping the mount would stop
+  # Docker and every container with it. At the end, whatever was running and
+  # went down anyway is started again.
+  for unit_file in "${SELECTED_UNITS[@]}"; do
+    UNIT_NAME="$(basename "$unit_file")"
+    for dep in $(listar_dependencias "${UNIT_NAME%.mount}"); do
+      systemctl is-active -q "$dep" && [[ " ${ativos[*]-} " != *" $dep "* ]] && ativos+=("$dep")
+    done
+  done
+  msg deps_removing; echo
+  for unit_file in "${SELECTED_UNITS[@]}"; do
+    UNIT_NAME="$(basename "$unit_file")"
+    remover_dependencias "${UNIT_NAME%.mount}"
+  done
+  sudo systemctl daemon-reload
+
+  # A .automount sai primeiro: com ela de pé, desmontar só a faria montar de novo.
+  # The .automount goes first: while it is up, unmounting would just remount.
+  for unit_file in "${SELECTED_UNITS[@]}"; do
+    auto="$(automount_de "$unit_file")"
+    [[ -f "$auto" ]] || continue
+    sudo systemctl disable --now "$(basename "$auto")" 2>/dev/null || true
+    sudo rm -f "$auto"
+    echo "$(msg removed) $auto"
+  done
   echo
   msg unmounting; echo
   for mountpoint in "${SELECTED_WHERES[@]}"; do
@@ -2833,12 +3197,6 @@ remover_selecionadas() {
     UNIT_NAME="$(basename "$unit_file")"
     sudo systemctl disable --now "$UNIT_NAME" 2>/dev/null || true
     echo "$(msg disabled) $UNIT_NAME"
-  done
-
-  msg deps_removing; echo
-  for unit_file in "${SELECTED_UNITS[@]}"; do
-    UNIT_NAME="$(basename "$unit_file")"
-    remover_dependencias "${UNIT_NAME%.mount}"
   done
 
   msg removing_wait; echo
@@ -2873,6 +3231,12 @@ remover_selecionadas() {
   msg reloading; echo
   sudo systemctl daemon-reload
   sudo systemctl reset-failed
+
+  for dep in ${ativos[@]+"${ativos[@]}"}; do
+    systemctl is-active -q "$dep" && continue
+    echo "$(msg remount_start) $dep"
+    sudo systemctl start "$dep" || true
+  done
 
   echo
   msg remove_done; echo
@@ -2986,11 +3350,7 @@ editar_montagem() {
       read -rp "$(msg ask_domain)" DOMAIN
 
       msg writing_cred; echo
-      printf 'username=%s\npassword=%s\n' "$USERNAME" "$PASSWORD" \
-        | sudo tee "$TARGET_CRED" > /dev/null
-      [[ -n "$DOMAIN" ]] && printf 'domain=%s\n' "$DOMAIN" | sudo tee -a "$TARGET_CRED" > /dev/null
-      sudo chown root:root "$TARGET_CRED"
-      sudo chmod 600 "$TARGET_CRED"
+      gravar_credencial "$TARGET_CRED" "$USERNAME" "$PASSWORD" "$DOMAIN"
       ;;
     2)
       CURRENT_VER="$(grep -m1 -oE 'vers=[^,]+' "$TARGET_UNIT" | cut -d= -f2 || echo "?")"
@@ -3020,7 +3380,17 @@ editar_montagem() {
 
       NEW_TMO=30
       NEW_DEADLINE=0
-      if (( NEW_MODE == 4 )); then
+      if (( NEW_MODE == 5 )); then
+        echo
+        say "A pasta passa a conectar só quando alguém a abrir. Se ela estiver conectada agora, eu a solto e religo assim, parando e voltando os programas que dependem dela." \
+            "The folder will connect only when someone opens it. If it is connected now, I let it go and switch it over, stopping and restarting the programs that depend on it."
+        local deps_atuais; deps_atuais="$(listar_dependencias "${UNIT_NAME%.mount}")"
+        if [[ -n "$deps_atuais" ]]; then
+          say "Estes programas deixam de esperar por ela, para não falharem fora de casa: $deps_atuais" \
+              "These programs stop waiting for it, so they do not fail away from home: $deps_atuais"
+          remover_dependencias "${UNIT_NAME%.mount}"
+        fi
+      elif (( NEW_MODE == 4 )); then
         echo
         msg guard_hint1
         msg guard_hint2
@@ -3135,7 +3505,15 @@ editar_montagem() {
   if (( REENABLE == 1 )); then
     echo "$(msg enabling) $UNIT_NAME"
     sudo systemctl disable "$UNIT_NAME" &>/dev/null || true
-    sudo systemctl enable "$UNIT_NAME" || true
+    if [[ "$(unit_boot_mode "$TARGET_UNIT")" == 5 ]]; then
+      if ligar_unidade "$TARGET_UNIT"; then
+        linha_ok "$(t 'Sob demanda ligado; a pasta abriu e conectou.' 'On demand is on; the folder opened and connected.')"
+      else
+        linha_aviso "$(t 'Sob demanda ligado, mas a pasta não conectou agora (o NAS está fora de alcance?).' 'On demand is on, but the folder did not connect now (is the NAS out of reach?).')"
+      fi
+    else
+      sudo systemctl enable "$UNIT_NAME" || true
+    fi
     if [[ "$(unit_boot_mode "$TARGET_UNIT")" == 4 ]]; then
       instalar_guardiao
     else
@@ -3160,6 +3538,7 @@ editar_montagem() {
 
   echo
   msg edit_done; echo
+  anotar "$(linha_ok "$(t "Alterada: $TARGET_WHERE" "Changed: $TARGET_WHERE")")"
 }
 
 # ╔══════════════════════════════════════════════════════════════╗
@@ -3188,7 +3567,7 @@ converter_todas_guardiao() {
   for f in "${UNIT_FILES[@]}"; do
     unit="$(basename "$f")"
     esc="${unit%.mount}"
-    if [[ "$(unit_boot_mode "$f")" == 4 ]]; then
+    if [[ "$(unit_boot_mode "$f")" == 4 || "$(unit_boot_mode "$f")" == 5 ]]; then
       echo "$(msg migrate_skip) $unit"
       continue
     fi
@@ -3235,6 +3614,235 @@ aplicar_dono_todas() {
     echo "$(msg owner_set) $(basename "$f"): $(descrever_permissao "$opts")"
   done
   sudo systemctl daemon-reload
+}
+
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  PASTAS DA VERSÃO 1 / VERSION 1 FOLDERS                      ║
+# ╚══════════════════════════════════════════════════════════════╝
+#
+# A v1 gerava montagens que seguram o boot (modos 1 a 3), abertas a todo
+# usuário (noperm), com serviço de espera, versão do SMB fixa (vers=3.0 era o
+# padrão) e quase sempre pelo IP. Cada um desses sinais vira uma frase; a
+# atualização testa antes de trocar o endereço ou a versão e guarda cópia.
+# v1 made mounts that hold up boot (modes 1 to 3), open to every user (noperm),
+# with a wait service, a fixed SMB version (vers=3.0 was the default) and almost
+# always by IP. Each sign becomes a sentence; the upgrade tests before changing
+# the address or the version, and keeps a backup.
+
+declare -A NOME_CACHE=()
+
+# nome_de_ip <ip> -> NOME_IP, um nome que resolve para esse mesmo IP (ex.:
+# piano.local). Grava em variável, não imprime: chamada por substituição de
+# comando, o cache ficaria preso no subshell e cada tela repetiria as consultas.
+# Sets NOME_IP instead of printing: through command substitution the cache would
+# be trapped in the subshell and every screen would repeat the lookups.
+nome_de_ip() {
+  local ip="$1" n="" nb=""
+  NOME_IP=""
+  if [[ -n "${NOME_CACHE[$ip]+x}" ]]; then
+    NOME_IP="${NOME_CACHE[$ip]}"
+    [[ -n "$NOME_IP" ]]
+    return
+  fi
+  n="$(timeout 2 getent hosts "$ip" 2>/dev/null | awk '{print $2; exit}' || true)"
+  if [[ -z "$n" ]]; then
+    coletar_mdns
+    n="$(awk -F';' -v ip="$ip" '$3 == "IPv4" && $8 == ip {print $7; exit}' <<< "$MDNS_CACHE" || true)"
+  fi
+  if [[ -z "$n" ]] && command -v nmblookup &>/dev/null; then
+    nb="$(timeout 3 nmblookup -A "$ip" 2>/dev/null | awk '$2 == "<00>" && $0 !~ /GROUP/ {print $1; exit}' || true)"
+    [[ -n "$nb" ]] && n="$nb.local"
+  fi
+  n="${n,,}"
+  if [[ -n "$n" && "$(timeout 3 getent hosts "$n" 2>/dev/null | awk '{print $1; exit}' || true)" == "$ip" ]]; then
+    NOME_CACHE[$ip]="$n"; NOME_IP="$n"; return 0
+  fi
+  NOME_CACHE[$ip]=""
+  return 1
+}
+
+# sinais_antiga <unit_file> -> ANT_SINAIS (frases) e ANT_NOME (nome no lugar do IP)
+# Devolve 0 se a pasta tem algum sinal da v1.
+sinais_antiga() {
+  local f="$1" opts what srv vers modo feita
+  ANT_SINAIS=(); ANT_NOME=""
+  # Marcada pela v2 em diante: escolhas do Avançado (modo de espera, versão
+  # fixa, IP) são de propósito e não contam como sinal de versão antiga.
+  # Marked by v2 onwards: Advanced choices (wait mode, fixed version, IP) are
+  # deliberate and do not count as signs of an old version.
+  feita="$(versao_unidade "$f")"
+  [[ "$feita" =~ ^([0-9]+) ]] && (( BASH_REMATCH[1] >= 2 )) && return 1
+  opts="$(grep -m1 '^Options=' "$f" | cut -d= -f2-)"
+  what="$(grep -m1 '^What=' "$f" | cut -d= -f2-)"
+  srv="$(servidor_de "$what")"
+  modo="$(unit_boot_mode "$f")"
+  (( modo < 4 )) && ANT_SINAIS+=("$(t 'pode segurar o boot e não volta sozinha se o NAS reiniciar' 'can hold up boot and does not come back by itself if the NAS reboots')")
+  [[ ",$opts," == *,noperm,* ]] && ANT_SINAIS+=("$(t 'qualquer usuário ou programa deste computador abre os arquivos' 'any user or program on this computer can open the files')")
+  [[ -n "$(unit_wait_unit "$f")" ]] && ANT_SINAIS+=("$(t 'tem um serviço de espera que não é mais preciso' 'has a wait service that is no longer needed')")
+  vers="$(grep -oE '(^|,)vers=[^,]+' <<< "$opts" | cut -d= -f2 || true)"
+  [[ -n "$vers" && "$vers" != default ]] && ANT_SINAIS+=("$(t "usa a versão $vers do SMB fixa, em vez da melhor que o NAS aceitar" "uses SMB version $vers fixed, instead of the best the NAS accepts")")
+  if e_ipv4 "$srv" && nome_de_ip "$srv"; then
+    ANT_NOME="$NOME_IP"
+    ANT_SINAIS+=("$(t "usa o endereço $srv, que muda se o roteador der outro; o nome $ANT_NOME funciona" "uses the address $srv, which changes if the router hands out another; the name $ANT_NOME works")")
+  else
+    ANT_NOME=""
+  fi
+  (( ${#ANT_SINAIS[@]} > 0 ))
+}
+
+# contar_antigas -> ANTIGAS (índices em UNIT_FILES); chama coletar_montagens antes
+contar_antigas() {
+  local i
+  ANTIGAS=()
+  for i in "${!UNIT_FILES[@]}"; do
+    sinais_antiga "${UNIT_FILES[$i]}" && ANTIGAS+=("$i")
+  done
+  return 0
+}
+
+# testar_montagem <what> <options>: monta numa pasta temporária e desmonta
+testar_montagem() {
+  local what="$1" opts="$2" dir rc=1
+  dir="$(sudo mktemp -d /run/smb-wizard-teste-XXXXXX)" || return 1
+  sudo timeout 25 mount -t cifs "$what" "$dir" -o "$opts" &>/dev/null && rc=0
+  if (( rc == 0 )); then sudo umount "$dir" 2>/dev/null || sudo umount -l "$dir" 2>/dev/null || true; fi
+  sudo rmdir "$dir" 2>/dev/null || true
+  return "$rc"
+}
+
+assistente_atualizar() {
+  coletar_montagens
+  contar_antigas
+  echo
+  if (( ${#ANTIGAS[@]} == 0 )); then
+    linha_ok "$(t 'Nenhuma pasta antiga: todas já estão no jeito atual.' 'No old folders: all of them are already up to date.')"
+    return
+  fi
+  say "Estas pastas foram criadas por uma versão antiga do smb-wizard:" \
+      "These folders were made by an old version of smb-wizard:"
+  local i s
+  for i in "${ANTIGAS[@]}"; do
+    sinais_antiga "${UNIT_FILES[$i]}"
+    echo
+    echo "  $C_B$(rotulo_pasta "$i")$C_0"
+    for s in "${ANT_SINAIS[@]}"; do echo "      - $s"; done
+  done
+  echo
+  say "Quais atualizar?" "Which ones should be updated?"
+  msg deps_hint; echo
+  local labels=()
+  for i in "${ANTIGAS[@]}"; do labels+=("$(rotulo_pasta "$i")"); done
+  MULTISELECT_PRESELECTED="*"
+  menu_multiselect "${labels[@]}"
+  MULTISELECT_PRESELECTED=""
+  local escolhidas=() k
+  for k in ${SELECTED_INDEXES[@]+"${SELECTED_INDEXES[@]}"}; do escolhidas+=("${ANTIGAS[$((k - 1))]}"); done
+  (( ${#escolhidas[@]} > 0 )) || { say "Nada escolhido." "Nothing chosen."; return; }
+
+  local modo=4
+  echo
+  say "Este computador fica sempre na rede do NAS?" "Does this computer always stay on the NAS's network?"
+  menu_select "$(t 'Sim, fica sempre aqui (computador de mesa, servidor, Raspberry Pi)' 'Yes, it always stays here (desktop, server, Raspberry Pi)')" \
+              "$(t 'Não, ele sai de casa (notebook, Steam Deck): conectar só quando eu abrir a pasta' 'No, it leaves home (laptop, Steam Deck): connect only when I open the folder')"
+  (( SELECTED_INDEX == 2 )) && modo=5
+
+  local precisa_dono=0
+  for i in "${escolhidas[@]}"; do
+    [[ ",$(grep -m1 '^Options=' "${UNIT_FILES[$i]}" | cut -d= -f2-)," == *,noperm,* ]] && precisa_dono=1
+  done
+  (( precisa_dono == 1 )) && perguntar_dono
+
+  secao "$(t 'Resumo' 'Summary')"
+  say "Vou fazer assim, em cada pasta escolhida:" "Here is the plan, for each chosen folder:"
+  if (( modo == 5 )); then
+    say "  - Conectar só quando a pasta for aberta (sob demanda)." "  - Connect only when the folder is opened (on demand)."
+  else
+    say "  - Modo guardião: o boot não espera, e a pasta volta sozinha quando o NAS voltar." "  - Guard mode: boot does not wait, and the folder comes back by itself when the NAS does."
+  fi
+  (( precisa_dono == 1 )) && say "  - Neste computador, só ${MOUNT_OWNER:-$(t 'todos' 'everyone')} abre os arquivos." "  - On this computer, only ${MOUNT_OWNER:-everyone} may open the files."
+  say "  - Trocar o IP pelo nome e a versão fixa do SMB pela negociada, só se o teste montar; se não montar, fica como está." \
+      "  - Swap the IP for the name and the fixed SMB version for the negotiated one, only if the test mounts; otherwise it stays as is."
+  say "  - Guardar cópia das unidades em /etc/smb-wizard/backup e remontar. Os programas que dependem delas (ex.: Docker) param por alguns segundos e voltam sozinhos." \
+      "  - Keep a copy of the units in /etc/smb-wizard/backup and remount. Programs that depend on them (e.g. Docker) stop for a few seconds and come back by themselves."
+  echo
+  sim_nao "Atualizar?" "Update?" s || { say "Cancelado." "Cancelled."; return; }
+
+  local LOG bak f unit esc what where opts desc srv share novo_what novas base vers mudou remontar=() feitas=()
+  LOG="$(mktemp /tmp/smb-wizard-XXXXXX.log)"
+  bak="/etc/smb-wizard/backup/$(date +%Y-%m-%d-%H%M%S)"
+  sudo mkdir -p "$bak"
+  secao "$(t 'Atualizando' 'Updating')"
+  for i in "${escolhidas[@]}"; do
+    f="${UNIT_FILES[$i]}"; unit="$(basename "$f")"; esc="${unit%.mount}"
+    printf '  %s%s ...%s' "$C_D" "${WHERES[$i]}" "$C_0"
+    sinais_antiga "$f"
+    desc="$(grep -m1 '^Description=' "$f" | cut -d= -f2-)"
+    what="$(grep -m1 '^What=' "$f" | cut -d= -f2-)"
+    where="$(grep -m1 '^Where=' "$f" | cut -d= -f2-)"
+    opts="$(grep -m1 '^Options=' "$f" | cut -d= -f2-)"
+    opts="$(sed -E 's/(^|,)nofail(,|$)/\1/; s/,$//; s/^,//' <<< "$opts")"
+    srv="$(servidor_de "$what")"; share="$(share_de "$what")"
+    novo_what="$what"; novas="$opts"; mudou=()
+    # O teste usa as opções sem as de dono: o mount de teste é do root.
+    # The test uses the options without the owner ones: the test mount is root's.
+    base="$(trocar_permissao "$opts" "" | sed -E 's/(^|,)(file_mode|dir_mode)=[0-9]+//g; s/(^|,)noperm//g; s/^,//')"
+    if [[ -n "$ANT_NOME" ]] && testar_montagem "//$ANT_NOME/$share" "$base" ; then
+      novo_what="//$ANT_NOME/$share"; mudou+=("$(t "nome $ANT_NOME" "name $ANT_NOME")")
+    fi
+    vers="$(grep -oE '(^|,)vers=[^,]+' <<< "$opts" | cut -d= -f2 || true)"
+    if [[ -n "$vers" && "$vers" != default ]]; then
+      local base2; base2="$(sed -E "s/(^|,)vers=[^,]+/\1vers=default/" <<< "$base")"
+      if testar_montagem "$novo_what" "$base2"; then
+        novas="$(sed -E "s/(^|,)vers=[^,]+/\1vers=default/" <<< "$novas")"; mudou+=("$(t 'SMB negociado' 'negotiated SMB')")
+      fi
+    fi
+    if [[ ",$opts," == *,noperm,* ]]; then
+      novas="$(trocar_permissao "$novas" "$MOUNT_OWNER")"; mudou+=("$(t "dono ${MOUNT_OWNER:-todos}" "owner ${MOUNT_OWNER:-all}")")
+    fi
+    {
+      sudo cp -p "$f" "$bak"/
+      [[ -f "$UNIT_DIR/$(wait_unit_name "$esc")" ]] && sudo cp -p "$UNIT_DIR/$(wait_unit_name "$esc")" "$bak"/
+      [[ -n "$(unit_wait_unit "$f")" ]] && remover_unidade_espera "$esc"
+      (( modo == 5 )) && remover_dependencias "$esc"
+      gerar_unidade "$f" "$desc" "$novo_what" "$where" "$novas" "$modo" 30 ""
+    } >> "$LOG" 2>&1
+    if ! validar_unidade "$f" >> "$LOG" 2>&1; then
+      # Unidade inválida: volta a cópia.
+      # Invalid unit: put the copy back.
+      sudo cp -p "$bak/$unit" "$f"
+      printf '\r'; tput el 2>/dev/null || true
+      linha_erro "$(t "${WHERES[$i]}: não deu para atualizar; ficou como estava." "${WHERES[$i]}: could not be updated; left as it was.")"
+      continue
+    fi
+    (( modo == 5 )) && mudou=("$(t 'sob demanda' 'on demand')" ${mudou[@]+"${mudou[@]}"}) || mudou=("$(t 'guardião' 'guard')" ${mudou[@]+"${mudou[@]}"})
+    printf '\r'; tput el 2>/dev/null || true
+    linha_ok "${WHERES[$i]}: $(IFS=,; echo "${mudou[*]}" | sed 's/,/, /g')"
+    anotar "$(linha_ok "$(t "Atualizada: ${WHERES[$i]}" "Updated: ${WHERES[$i]}") ($(IFS=,; echo "${mudou[*]}" | sed 's/,/, /g'))")"
+    remontar+=("$f"); feitas+=("$f")
+  done
+  sudo systemctl daemon-reload
+  if (( ${#remontar[@]} > 0 )); then
+    {
+      for f in "${remontar[@]}"; do
+        sudo systemctl disable "$(basename "$f")" &>/dev/null || true
+        if (( modo == 5 )); then ligar_unidade "$f" || true; else sudo systemctl enable "$(basename "$f")" || true; fi
+      done
+      if (( modo == 4 )); then
+        instalar_guardiao
+        remontar_montagens "${remontar[@]}"
+      else
+        remover_guardiao_se_ocioso
+      fi
+    } >> "$LOG" 2>&1
+  fi
+  echo
+  linha_ok "$C_B$(t "Pronto! ${#feitas[@]} pasta(s) atualizada(s)." "Done! ${#feitas[@]} folder(s) updated.")$C_0"
+  say "  Cópia das unidades antigas: $bak" "  Copy of the old units: $bak"
+  como_conferir ${feitas[@]+"${feitas[@]}"}
+  echo
+  say "Detalhes técnicos: $LOG" "Technical details: $LOG"
+  anotar "    $(t 'Cópia das unidades antigas' 'Copy of the old units'): $bak"
+  anotar "    $(t 'Registro' 'Log'): $LOG"
 }
 
 # ╔══════════════════════════════════════════════════════════════╗
@@ -3290,8 +3898,10 @@ estado_pasta() {
   local f="$1" where="$2" what="$3" unit srv
   unit="$(basename "$f")"
   srv="$(servidor_de "$what")"
-  if findmnt -rn --mountpoint "$where" &>/dev/null; then
+  if findmnt -rn -t cifs --mountpoint "$where" &>/dev/null; then
     if timeout -s KILL 3 stat -f -- "$where" &>/dev/null; then ESTADO=ok; else ESTADO=travada; fi
+  elif (( $(unit_boot_mode "$f") == 5 )); then
+    if systemctl is-active -q "$(basename "$(automount_de "$f")")"; then ESTADO=demanda; else ESTADO=desligada; fi
   elif ! systemctl is-enabled -q "$unit" 2>/dev/null; then
     ESTADO=desligada
   elif porta_aberta "$srv" 445 2; then
@@ -3301,10 +3911,20 @@ estado_pasta() {
   fi
   case "$ESTADO" in
     ok)        ESTADO_TXT="$(t 'conectada' 'connected')" ;;
+    demanda)   ESTADO_TXT="$(t 'pronta: conecta quando a pasta for aberta' 'ready: connects when the folder is opened')" ;;
     travada)   ESTADO_TXT="$(t 'não responde (o NAS pode ter reiniciado)' 'not responding (the NAS may have rebooted)')" ;;
     desligada) ESTADO_TXT="$(t 'desligada' 'turned off')" ;;
     falhou)    ESTADO_TXT="$(t 'não conectou, mas o NAS está no ar' 'not connected, but the NAS is up')" ;;
     esperando) ESTADO_TXT="$(t 'esperando o NAS ligar' 'waiting for the NAS')" ;;
+  esac
+}
+
+# estado_colorido -> ESTADO_TXT com símbolo e cor
+estado_colorido() {
+  case "$ESTADO" in
+    ok|demanda) printf '%s%s %s%s' "$C_VERDE" "$S_OK" "$ESTADO_TXT" "$C_0" ;;
+    esperando)  printf '%s%s %s%s' "$C_AMAR" "$S_AVISO" "$ESTADO_TXT" "$C_0" ;;
+    *)          printf '%s%s %s%s' "$C_VERM" "$S_ERRO" "$ESTADO_TXT" "$C_0" ;;
   esac
 }
 
@@ -3334,6 +3954,7 @@ rotulo_pasta() {
 linha_estado() {
   coletar_montagens
   local n=${#UNIT_FILES[@]} i ok=0 esp=0 prob=0
+  ANTIGAS=()
   if (( n == 0 )); then
     say "Nenhuma pasta da rede conectada ainda." "No network folder connected yet."
     return
@@ -3341,19 +3962,24 @@ linha_estado() {
   for i in "${!UNIT_FILES[@]}"; do
     estado_pasta "${UNIT_FILES[$i]}" "${WHERES[$i]}" "${WHATS[$i]}"
     case "$ESTADO" in
-      ok) ok=$((ok + 1)) ;;
+      ok|demanda) ok=$((ok + 1)) ;;
       esperando) esp=$((esp + 1)) ;;
       *) prob=$((prob + 1)) ;;
     esac
   done
   local partes=()
-  (( ok > 0 ))   && partes+=("$ok $(t 'conectada(s)' 'connected')")
-  (( esp > 0 ))  && partes+=("$esp $(t 'esperando o NAS' 'waiting for the NAS')")
-  (( prob > 0 )) && partes+=("$prob $(t 'com problema' 'with a problem')")
+  (( ok > 0 ))   && partes+=("$C_VERDE$S_OK $ok $(t 'em ordem' 'fine')$C_0")
+  (( esp > 0 ))  && partes+=("$C_AMAR$S_AVISO $esp $(t 'esperando o NAS' 'waiting for the NAS')$C_0")
+  (( prob > 0 )) && partes+=("$C_VERM$S_ERRO $prob $(t 'com problema' 'with a problem')$C_0")
   local junto="" pt
   for pt in "${partes[@]}"; do junto="${junto:+$junto, }$pt"; done
   printf '%s %s\n' "$(t 'Pastas da rede:' 'Network folders:')" "$junto"
   (( prob > 0 )) && say "  Use \"Verificar e consertar\"." "  Use \"Check and fix\"."
+  contar_antigas
+  if (( ${#ANTIGAS[@]} > 0 )); then
+    linha_aviso "$(t "${#ANTIGAS[@]} pasta(s) criada(s) por uma versão antiga do smb-wizard. Use \"Atualizar as pastas antigas\"." \
+                     "${#ANTIGAS[@]} folder(s) made by an old version of smb-wizard. Use \"Update old folders\".")"
+  fi
   return 0
 }
 
@@ -3361,7 +3987,15 @@ linha_estado() {
 # (o printf %-Ns conta bytes, e "situação" tem dois caracteres de 2 bytes).
 # campo <label> <value>: aligns by characters, not bytes (printf %-Ns counts
 # bytes, and accented labels have multi-byte characters).
-campo() { printf '      %s%*s %s\n' "$1" $(( 23 - ${#1} > 0 ? 23 - ${#1} : 0 )) '' "$2"; }
+# Conta os caracteres tirando os bytes de continuação do UTF-8, para dar certo
+# mesmo quando o locale pedido (pt_BR.UTF-8) não está instalado e o bash conta bytes.
+# Counts characters by dropping UTF-8 continuation bytes, so it works even when
+# the requested locale is not installed and bash counts bytes.
+campo() {
+  local n
+  n="$(printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | LC_ALL=C wc -c)"
+  printf '      %s%*s %s\n' "$1" $(( 23 - n > 0 ? 23 - n : 0 )) '' "$2"
+}
 
 ver_pastas() {
   coletar_montagens
@@ -3375,12 +4009,14 @@ ver_pastas() {
     estado_pasta "${UNIT_FILES[$i]}" "${WHERES[$i]}" "${WHATS[$i]}"
     opts="$(grep -m1 '^Options=' "${UNIT_FILES[$i]}" | cut -d= -f2-)"
     deps="$(listar_dependencias "$(basename "${UNIT_FILES[$i]}" .mount)")"
-    echo "  $(share_de "${WHATS[$i]}"), $(t 'do' 'from') $(servidor_de "${WHATS[$i]}")"
+    echo "  $C_B$(share_de "${WHATS[$i]}")$C_0, $(t 'do' 'from') $(servidor_de "${WHATS[$i]}")"
     campo "$(t 'aparece em:' 'shows up at:')" "${WHERES[$i]}"
-    campo "$(t 'situação:' 'status:')" "$ESTADO_TXT"
+    campo "$(t 'situação:' 'status:')" "$(estado_colorido)"
     campo "$(t 'quem pode abrir:' 'who may open it:')" "$(quem_abre "$opts")"
     [[ -n "$deps" ]] && campo "$(t 'programas que esperam:' 'programs that wait:')" "$deps"
-    if (( $(unit_boot_mode "${UNIT_FILES[$i]}") != 4 )); then
+    if (( $(unit_boot_mode "${UNIT_FILES[$i]}") == 5 )); then
+      campo "$(t 'quando conecta:' 'when it connects:')" "$(t 'só quando a pasta é aberta' 'only when the folder is opened')"
+    elif (( $(unit_boot_mode "${UNIT_FILES[$i]}") != 4 )); then
       echo "      $(t 'aviso: conectada do jeito antigo, que pode segurar o boot' 'note: connected the old way, which can hold up boot')"
     fi
     echo
@@ -4050,8 +4686,8 @@ explicar_falha_login() {
       say "O NAS recusou este usuário. Confira no painel se ele tem permissão para usar o compartilhamento de pastas (SMB)." \
           "The NAS refused this user. Check in its admin page that the user may use folder sharing (SMB)." ;;
     *"protocol negotiation failed"*|*NT_STATUS_INVALID_NETWORK_RESPONSE*|*NT_STATUS_NOT_SUPPORTED*)
-      say "O aparelho só fala uma versão antiga do protocolo (SMB1). Ative o SMB2 ou SMB3 nele, ou use o menu Avançado." \
-          "The device only speaks an old protocol version (SMB1). Turn on SMB2 or SMB3 on it, or use the Advanced menu." ;;
+      say "O aparelho não aceitou nenhuma versão do protocolo que este computador fala, nem a 1.0. Ative o SMB2 ou SMB3 nele." \
+          "The device accepted none of the protocol versions this computer speaks, not even 1.0. Turn on SMB2 or SMB3 on it." ;;
     *NT_STATUS_CONNECTION_REFUSED*|*NT_STATUS_IO_TIMEOUT*|*NT_STATUS_HOST_UNREACHABLE*|*NT_STATUS_CONNECTION_RESET*|*NT_STATUS_CONNECTION_DISCONNECTED*)
       say "O NAS parou de responder ou bloqueou este computador (bloqueio automático depois de senhas erradas)." \
           "The NAS stopped answering or blocked this computer (auto block after wrong passwords)." ;;
@@ -4092,15 +4728,15 @@ sondar_publicas() {
     auth=(-U "guest%")
   fi
   for sh in "${SHARE_LIST[@]}"; do
-    out="$(timeout 15 smbclient "//$srv/$sh" "${auth[@]}" -c 'ls' 2>&1 || true)"
+    out="$(timeout 15 smbclient "//$srv/$sh" "${auth[@]}" ${SMBC_EXTRA[@]+"${SMBC_EXTRA[@]}"} -c 'ls' 2>&1 || true)"
     [[ "$out" == *NT_STATUS* || -z "$out" ]] && continue
     marca=".smb-wizard-teste-$RANDOM"
-    out="$(timeout 15 smbclient "//$srv/$sh" "${auth[@]}" -c "mkdir $marca" 2>&1 || true)"
+    out="$(timeout 15 smbclient "//$srv/$sh" "${auth[@]}" ${SMBC_EXTRA[@]+"${SMBC_EXTRA[@]}"} -c "mkdir $marca" 2>&1 || true)"
     PUB_SHARES+=("$sh")
     if [[ "$out" == *NT_STATUS* ]]; then
       PUB_ACESSO+=("$(t 'só leitura' 'read only')")
     else
-      timeout 15 smbclient "//$srv/$sh" "${auth[@]}" -c "rmdir $marca" &>/dev/null || true
+      timeout 15 smbclient "//$srv/$sh" "${auth[@]}" ${SMBC_EXTRA[@]+"${SMBC_EXTRA[@]}"} -c "rmdir $marca" &>/dev/null || true
       PUB_ACESSO+=("$(t 'leitura e escrita' 'read and write')")
     fi
   done
@@ -4121,7 +4757,7 @@ assistente_conectar() {
   encontrar_servidor
   [[ -n "$SERVIDOR" ]] || return 0
   local SERVER="$SERVIDOR" i
-  CONECTADAS_AGORA=()
+  CONECTADAS_AGORA=(); SMBC_EXTRA=(); SMB1_SERVIDOR=0; VERSAO_ESCOLHIDA=""
 
   # Pastas públicas primeiro: não pedem senha e são as mais simples de conectar.
   # Public folders first: no password needed, the simplest ones to connect.
@@ -4224,7 +4860,7 @@ assistente_conectar() {
 conectar_pastas() {
   local SERVER="$1" USERNAME="$2" PASSWORD="$3" DOMAIN="$4"
   # Pastas / folders
-  echo
+  secao "$(t 'Pastas' 'Folders')"
   say "Quais pastas você quer neste computador?" "Which folders do you want on this computer?"
   msg deps_hint; echo
   local slabels=() i
@@ -4286,8 +4922,25 @@ conectar_pastas() {
 
   perguntar_dono
 
+  # Fica em casa ou sai de casa: guardião ou sob demanda.
+  # Stays home or travels: guard or on demand.
+  local modo=4
+  echo
+  say "Este computador fica sempre na rede do NAS?" "Does this computer always stay on the NAS's network?"
+  menu_select "$(t 'Sim, fica sempre aqui (computador de mesa, servidor, Raspberry Pi)' 'Yes, it always stays here (desktop, server, Raspberry Pi)')" \
+              "$(t 'Não, ele sai de casa (notebook, Steam Deck): conectar só quando eu abrir a pasta' 'No, it leaves home (laptop, Steam Deck): connect only when I open the folder')"
+  (( SELECTED_INDEX == 2 )) && modo=5
+
+  # Versão do SMB: negociada, salvo aparelho que só fala a 1.0.
+  # SMB version: negotiated, unless the device only speaks 1.0.
+  local versao="${VERSAO_ESCOLHIDA:-default}"
+  if (( SMB1_SERVIDOR == 1 )) && [[ "$versao" != "1.0" ]]; then
+    aceitar_smb1 || { say "Cancelado." "Cancelled."; return; }
+    versao="1.0"; VERSAO_ESCOLHIDA="1.0"
+  fi
+
   DEP_SERVICES=""
-  if detectar_docker; then
+  if (( modo == 4 )) && detectar_docker; then
     echo
     say "Algum contêiner do Docker usa essas pastas?" "Does any Docker container use these folders?"
     say "  (Se usar, o Docker passa a esperar as pastas no boot. Dá para mudar depois.)" \
@@ -4301,18 +4954,28 @@ conectar_pastas() {
   nas_nome="$SERVER"
   lista="$(printf '%s, ' "${finais[@]}")"; lista="${lista%, }"
   while true; do
-    echo
+    secao "$(t 'Resumo' 'Summary')"
     say "Vou fazer assim:" "Here is the plan:"
     say "  - Conectar $lista, do NAS $nas_nome." "  - Connect $lista, from the NAS $nas_nome."
-    [[ -z "$USERNAME" ]] && say "  - Sem senha: são pastas abertas a visitantes no NAS." "  - No password: these folders are open to guests on the NAS."
+    if [[ -z "$USERNAME" ]]; then
+      say "  - Sem senha: são pastas abertas a visitantes no NAS." "  - No password: these folders are open to guests on the NAS."
+    else
+      say "  - No NAS, entra como $USERNAME." "  - On the NAS, it logs in as $USERNAME."
+    fi
     say "  - Elas aparecem em $base." "  - They show up under $base."
     if [[ -n "$MOUNT_OWNER" ]]; then
-      say "  - Só $MOUNT_OWNER (e o administrador) pode abrir os arquivos." "  - Only $MOUNT_OWNER (and the administrator) may open the files."
+      say "  - Neste computador, só $MOUNT_OWNER (e o administrador) abre os arquivos." "  - On this computer, only $MOUNT_OWNER (and the administrator) may open the files."
     else
-      say "  - Todos os usuários e programas deste computador podem abrir os arquivos." "  - Every user and program on this computer may open the files."
+      say "  - Neste computador, todos os usuários e programas abrem os arquivos." "  - On this computer, every user and program may open the files."
     fi
-    say "  - Se o NAS desligar, este computador liga normalmente e as pastas voltam sozinhas quando ele voltar." \
-        "  - If the NAS goes down, this computer still starts normally and the folders come back by themselves."
+    if (( modo == 5 )); then
+      say "  - Elas conectam só quando alguém abre a pasta e se soltam depois de 10 minutos sem uso. Fora de casa, nada fica travado." \
+          "  - They connect only when someone opens the folder and let go after 10 idle minutes. Away from home, nothing hangs."
+    else
+      say "  - Se o NAS desligar, este computador liga normalmente e as pastas voltam sozinhas quando ele voltar." \
+          "  - If the NAS goes down, this computer still starts normally and the folders come back by themselves."
+    fi
+    [[ "$versao" == "1.0" ]] && say "  - Com o SMB 1.0, que este aparelho exige." "  - With SMB 1.0, which this device requires."
     [[ -n "$DEP_SERVICES" ]] && say "  - O Docker espera as pastas antes de ligar os contêineres." "  - Docker waits for the folders before starting containers."
     echo
     menu_select "$(t 'Conectar' 'Connect')" "$(t 'Ver os detalhes técnicos' 'Show the technical details')" "$(t 'Cancelar' 'Cancel')"
@@ -4321,8 +4984,12 @@ conectar_pastas() {
       2)
         echo
         for i in "${!finais[@]}"; do echo "    //$SERVER/${finais[$i]} -> ${destinos[$i]}"; done
-        echo "    Options=$( [[ -z "$USERNAME" ]] && echo guest || echo 'credentials=/etc/samba-cred-...'),vers=default,iocharset=utf8,$(opcoes_permissao "$MOUNT_OWNER"),_netdev,nofail"
-        echo "    $(boot_mode_label 4), smb-wizard-guard.timer"
+        echo "    Options=$( [[ -z "$USERNAME" ]] && echo guest || echo 'credentials=/etc/samba-cred-...'),vers=$versao,iocharset=utf8,$(opcoes_permissao "$MOUNT_OWNER"),_netdev,nofail"
+        if (( modo == 5 )); then
+          echo "    $(boot_mode_label 5), .automount TimeoutIdleSec=$AUTO_IDLE"
+        else
+          echo "    $(boot_mode_label 4), smb-wizard-guard.timer"
+        fi
         echo "    RequiresMountsFor: ${DEP_SERVICES:-$(t 'nenhum' 'none')}"
         echo "    $(t 'Credenciais' 'Credentials'): /etc/samba-cred-*.cred (0600, root)"
         ;;
@@ -4331,10 +4998,11 @@ conectar_pastas() {
   done
 
   local LOG; LOG="$(mktemp /tmp/smb-wizard-XXXXXX.log)"
-  echo
+  local feitas=() antes
+  secao "$(t 'Conectando' 'Connecting')"
   for i in "${!finais[@]}"; do
     sh="${finais[$i]}"; mp="${destinos[$i]}"
-    printf '  %s ... ' "$sh"
+    printf '  %s%s ...%s' "$C_D" "$sh" "$C_0"
     if [[ "${substituir[$i]}" == 1 ]]; then
       coletar_montagens
       local k
@@ -4352,19 +5020,60 @@ conectar_pastas() {
         sudo find "$mp" -mindepth 1 -maxdepth 1 -exec mv -t "$mp-local"/ {} +
       } >> "$LOG" 2>&1
     fi
+    antes="$(wc -l < "$LOG")"
+    local ok=0
     if PROV_AUTO_ROLLBACK=1 provisionar_montagem \
          "$SERVER" "$sh" "$mp" "$USERNAME" "$PASSWORD" "$DOMAIN" \
-         "default" 4 30 0 "$DEP_SERVICES" >> "$LOG" 2>&1 < /dev/null; then
+         "$versao" "$modo" 30 0 "$DEP_SERVICES" >> "$LOG" 2>&1 < /dev/null; then
+      ok=1
+    elif [[ "$versao" == "default" ]] && erro_de_versao "$(tail -n +"$((antes + 1))" "$LOG")"; then
+      # Recusou pela versão do SMB: descobrir qual ele aceita e tentar de novo.
+      # Refused over the SMB version: find out which one it takes and retry.
+      printf '\r'; tput el 2>/dev/null || true
+      printf '  %s%s: %s%s' "$C_D" "$sh" "$(t 'testando as versões do SMB...' 'trying SMB versions...')" "$C_0"
+      if testar_versoes "$SERVER" "$sh" "$USERNAME" "$PASSWORD" "$DOMAIN" \
+         && { [[ "$VERSAO_OK" != "1.0" ]] || { printf '\n'; aceitar_smb1; }; }; then
+        versao="$VERSAO_OK"; VERSAO_ESCOLHIDA="$VERSAO_OK"
+        echo "== $(t 'nova tentativa com' 'retrying with') vers=$versao" >> "$LOG"
+        PROV_AUTO_ROLLBACK=1 provisionar_montagem \
+          "$SERVER" "$sh" "$mp" "$USERNAME" "$PASSWORD" "$DOMAIN" \
+          "$versao" "$modo" 30 0 "$DEP_SERVICES" >> "$LOG" 2>&1 < /dev/null && ok=1
+      fi
+    fi
+    printf '\r'; tput el 2>/dev/null || true
+    if (( ok == 1 )); then
       local itens
-      itens="$(timeout 5 find "$mp" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l || echo '?')"
-      say "conectada, $itens itens, em $mp" "connected, $itens items, at $mp"
+      itens="$(timeout 40 find "$mp" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l || echo '?')"
+      linha_ok "$(t "$sh: conectada, $itens itens, em $mp" "$sh: connected, $itens items, at $mp")$( [[ "$versao" != default ]] && echo " (SMB $versao)")"
+      anotar "$(linha_ok "$(t "Conectada: //$SERVER/$sh em $mp" "Connected: //$SERVER/$sh at $mp")")"
       CONECTADAS_AGORA+=("$sh")
+      feitas+=("$(unidade_de "$mp")")
+      [[ "$itens" == 0 ]] && diagnosticar_vazia "$SERVER" "$sh" "$USERNAME" "$PASSWORD" "$DOMAIN"
     else
-      say "não conectou." "did not connect."
+      linha_erro "$(t "$sh: não conectou." "$sh: did not connect.")"
+      anotar "$(linha_erro "$(t "Não conectou: //$SERVER/$sh" "Did not connect: //$SERVER/$sh")")"
     fi
   done
+  # Fecho em uma linha: tudo certo, parte ou nada.
+  # One closing line: all fine, some, or none.
+  local total=${#finais[@]} certas=${#feitas[@]}
+  echo
+  if (( certas == total && modo == 5 )); then
+    linha_ok "$C_B$(t "Pronto! Tudo configurado: $( (( total == 1 )) && echo 'a pasta conecta' || echo 'as pastas conectam') quando for$( (( total > 1 )) && echo 'em') aberta$( (( total > 1 )) && echo s)." \
+                       "Done! All set: the folder$( (( total > 1 )) && echo s) will connect when opened.")$C_0"
+  elif (( certas == total )); then
+    linha_ok "$C_B$(t "Pronto! $( (( total == 1 )) && echo 'A pasta está conectada' || echo "As $total pastas estão conectadas") e $( (( total == 1 )) && echo 'volta' || echo 'voltam') sozinha$( (( total > 1 )) && echo s) depois de reiniciar." \
+                       "Done! $( (( total == 1 )) && echo 'The folder is' || echo "All $total folders are") connected and will come back by themselves after a restart.")$C_0"
+  elif (( certas > 0 )); then
+    linha_aviso "$(t "$certas de $total pastas conectadas. As outras não conectaram; os detalhes estão no registro abaixo." \
+                     "$certas of $total folders connected. The others did not; details are in the log below.")"
+  else
+    linha_erro "$(t 'Nenhuma pasta conectou. Os detalhes estão no registro abaixo.' 'No folder connected. Details are in the log below.')"
+  fi
+  como_conferir ${feitas[@]+"${feitas[@]}"}
   echo
   say "Detalhes técnicos desta operação: $LOG" "Technical details of this run: $LOG"
+  anotar "    $(t 'Registro' 'Log'): $LOG"
 }
 
 # ── Mudar / change ───────────────────────────────────────────────────────────
@@ -4400,13 +5109,10 @@ trocar_senha() {
     fi
     break
   done
-  {
-    printf 'username=%s\npassword=%s\n' "$usuario" "$senha"
-    if [[ -n "$dominio" ]]; then printf 'domain=%s\n' "$dominio"; fi
-  } | sudo tee "$cred" > /dev/null
-  sudo chmod 600 "$cred"
+  gravar_credencial "$cred" "$usuario" "$senha" "$dominio"
   remontar_montagens "$f" > /dev/null 2>&1 || true
-  say "Senha trocada." "Password changed."
+  linha_ok "$(t 'Senha trocada.' 'Password changed.')"
+  anotar "$(linha_ok "$(t "Senha trocada: $what" "Password changed: $what")")"
 }
 
 trocar_endereco() {
@@ -4421,6 +5127,7 @@ trocar_endereco() {
   sudo systemctl daemon-reload
   remontar_montagens "$f" > /dev/null 2>&1 || true
   say "Endereço trocado para $SERVIDOR." "Address changed to $SERVIDOR."
+  anotar "$(linha_ok "$(t "Endereço trocado: $novo" "Address changed: $novo")")"
 }
 
 assistente_mudar() {
@@ -4433,6 +5140,7 @@ assistente_mudar() {
               "$(t 'Quem pode abrir os arquivos' 'Who may open the files')" \
               "$(t 'Programas que precisam desta pasta' 'Programs that need this folder')" \
               "$(t 'O NAS mudou de endereço ou de nome' "The NAS's address or name changed")" \
+              "$(t 'Quando conecta (sempre, ou só quando a pasta é aberta)' 'When it connects (always, or only when the folder is opened)')" \
               "$(t 'Opções técnicas (Avançado)' 'Technical options (Advanced)')" \
               "$(t 'Voltar' 'Back')"
   case "$SELECTED_INDEX" in
@@ -4440,7 +5148,8 @@ assistente_mudar() {
     2) editar_montagem "$f" 5 ;;
     3) editar_montagem "$f" 4 ;;
     4) trocar_endereco "$f" "$what" ;;
-    5) editar_montagem "$f" ;;
+    5) editar_montagem "$f" 3 ;;
+    6) editar_montagem "$f" ;;
   esac
   return 0
 }
@@ -4477,7 +5186,11 @@ assistente_desconectar() {
   sim_nao "Desconectar?" "Disconnect?" n || { say "Cancelado." "Cancelled."; return; }
   local LOG; LOG="$(mktemp /tmp/smb-wizard-XXXXXX.log)"
   remover_selecionadas >> "$LOG" 2>&1 || true
-  say "Pronto. Detalhes técnicos: $LOG" "Done. Technical details: $LOG"
+  linha_ok "$(t 'Pronto. As pastas foram desconectadas.' 'Done. The folders were disconnected.')"
+  say "Detalhes técnicos: $LOG" "Technical details: $LOG"
+  local w
+  for w in "${SELECTED_WHERES[@]}"; do anotar "$(linha_ok "$(t "Desconectada: $w" "Disconnected: $w")")"; done
+  anotar "    $(t 'Registro' 'Log'): $LOG"
 }
 
 # ── Verificar e consertar / check and fix ────────────────────────────────────
@@ -4490,7 +5203,7 @@ assistente_consertar() {
     return
   fi
   say "Verificando..." "Checking..."
-  local i opts deps d antigo=0 aberto=() remontar=() parados=() problemas=0
+  local i f opts deps d antigo=0 aberto=() remontar=() parados=() automounts=() problemas=0
   for i in "${!UNIT_FILES[@]}"; do
     estado_pasta "${UNIT_FILES[$i]}" "${WHERES[$i]}" "${WHATS[$i]}"
     opts="$(grep -m1 '^Options=' "${UNIT_FILES[$i]}" | cut -d= -f2-)"
@@ -4500,8 +5213,13 @@ assistente_consertar() {
         remontar+=("${UNIT_FILES[$i]}"); problemas=$((problemas + 1)) ;;
       esperando)
         echo "  - $(rotulo_pasta "$i"): $ESTADO_TXT ($(t 'ligue o NAS; ela volta sozinha' 'turn the NAS on; it comes back by itself'))" ;;
+      desligada)
+        if (( $(unit_boot_mode "${UNIT_FILES[$i]}") == 5 )); then
+          echo "  - $(rotulo_pasta "$i"): $(t 'o sob demanda está desligado; abrir a pasta não conecta' 'on demand is off; opening the folder does not connect')"
+          automounts+=("${UNIT_FILES[$i]}"); problemas=$((problemas + 1))
+        fi ;;
     esac
-    if (( $(unit_boot_mode "${UNIT_FILES[$i]}") != 4 )); then
+    if (( $(unit_boot_mode "${UNIT_FILES[$i]}") < 4 )); then
       echo "  - $(rotulo_pasta "$i"): $(t 'conectada do jeito antigo, que pode segurar o boot e não volta sozinha' 'connected the old way, which can hold up boot and does not come back by itself')"
       antigo=1; problemas=$((problemas + 1))
     fi
@@ -4539,10 +5257,13 @@ assistente_consertar() {
   fi
   (( ${#remontar[@]} > 0 )) && remontar_montagens "${remontar[@]}" >> "$LOG" 2>&1 || true
   for d in ${parados[@]+"${parados[@]}"}; do sudo systemctl start "$d" >> "$LOG" 2>&1 || true; done
+  for f in ${automounts[@]+"${automounts[@]}"}; do ligar_unidade "$f" >> "$LOG" 2>&1 || true; done
   echo
   say "Feito. Situação agora:" "Done. Status now:"
   ver_pastas
   say "Detalhes técnicos: $LOG" "Technical details: $LOG"
+  anotar "$(linha_ok "$(t "Verificar e consertar: $problemas problema(s) tratados" "Check and fix: $problemas problem(s) handled")")"
+  anotar "    $(t 'Registro' 'Log'): $LOG"
 }
 
 # ── Avançado / advanced ──────────────────────────────────────────────────────
@@ -4553,6 +5274,7 @@ mostrar_ajuda() {
   echo "sudo smb-wizard.sh --owner $(t '<usuario|todos>' '<user|all>    ')      $(t 'quem pode usar os arquivos' 'who may use the files')"
   echo "sudo smb-wizard.sh --remount                    $(t 'remonta todas, parando e religando os dependentes' 'remount all, stopping and restarting dependents')"
   echo "sudo smb-wizard.sh --install-guard              $(t 'instala ou atualiza o guardião' 'install or update the guard')"
+  echo "sudo smb-wizard.sh --no-clear                   $(t 'assistente sem limpar a tela' 'wizard without clearing the screen')"
   echo "sudo smb-wizard.sh --version"
   echo "$(t 'Ex.' 'E.g.'): sudo smb-wizard.sh --guard-all --owner \"\$USER\" --remount"
 }
@@ -4613,8 +5335,12 @@ integracao_nas() {
 }
 
 menu_avancado() {
+  local primeira=1
   while true; do
-    echo
+    (( primeira == 1 )) || esperar_enter
+    primeira=0
+    TRILHA="$(t 'Avançado' 'Advanced')"
+    if (( TELA_ALT == 1 )); then tela "$TRILHA"; else echo; fi
     say "Avançado (modo manual)" "Advanced (manual mode)"
     menu_select \
       "$(t 'Listar montagens (detalhes técnicos)' 'List mounts (technical details)')" \
@@ -4653,6 +5379,97 @@ menu_avancado() {
 
 VERSION="2.0.0"
 
+# ── Tela alternativa / alternate screen ─────────────────────────────────────
+#
+# Como o less e o htop: o wizard roda na segunda tela do terminal, limpa a cada
+# etapa (cabeçalho fixo e trilha de onde a pessoa está) e, ao sair, devolve o
+# terminal exatamente como estava e imprime na tela normal o resumo do que foi
+# feito, que fica no histórico e dá para copiar. Sem terminal de verdade, com
+# TERM=dumb ou com --no-clear, a tela segue rolando como antes.
+# Like less and htop: the wizard runs on the terminal's second screen, clears at
+# each step (fixed header and a trail of where you are) and, on exit, gives the
+# terminal back exactly as it was and prints a summary of what was done on the
+# normal screen, where it stays in the scrollback. Without a real terminal, with
+# TERM=dumb or with --no-clear, the screen keeps scrolling as before.
+
+TELA_ALT=0
+TRILHA=""
+FEITO=()
+AGRADECER=0
+
+# anotar <linha>: entra no resumo impresso na saída
+anotar() { FEITO+=("$1"); }
+
+# tela <trilha>: tela limpa com o cabeçalho e a trilha
+tela() {
+  (( TELA_ALT == 1 )) || { [[ -n "${1:-}" ]] && secao_simples "$1"; return 0; }
+  printf '\e[H\e[2J'
+  cabecalho
+  [[ -n "${1:-}" ]] && printf '  %s%s%s\n' "$C_D" "$1" "$C_0"
+  echo
+}
+
+# secao_simples <título>: o título rolando, para quando não há tela alternativa
+secao_simples() { local t0=$TELA_ALT; TELA_ALT=0; secao "$1"; TELA_ALT=$t0; }
+
+# esperar_enter: antes de limpar, dá tempo de ler o resultado
+esperar_enter() {
+  (( TELA_ALT == 1 )) || return 0
+  echo
+  read -rp "$(msg press_enter)" _ || true
+}
+
+entrar_tela() {
+  [[ -t 0 && -t 1 && "${TERM:-dumb}" != dumb && "${SEM_LIMPAR:-0}" != 1 ]] || return 0
+  command -v tput &>/dev/null && tput smcup 2>/dev/null || return 0
+  TELA_ALT=1
+}
+
+# sair_tela: roda sempre na saída (trap EXIT), inclusive com Ctrl+C ou erro
+sair_tela() {
+  local rc=$?
+  tput cnorm 2>/dev/null || true
+  if (( TELA_ALT == 1 )); then
+    TELA_ALT=0
+    tput rmcup 2>/dev/null || true
+  fi
+  if (( ${#FEITO[@]} > 0 )); then
+    printf '%ssmb-wizard %s: %s%s\n' "$C_CIANO$C_B" "$VERSION" "$(t 'o que foi feito nesta sessão' 'what was done in this session')" "$C_0"
+    printf '%s\n' "${FEITO[@]}"
+    echo
+  fi
+  if (( rc != 0 && rc != 130 )); then
+    linha_erro "$(t "O smb-wizard parou com erro (código $rc)${ERRO_ONDE:+ em: $ERRO_ONDE}." "smb-wizard stopped with an error (code $rc)${ERRO_ONDE:+ at: $ERRO_ONDE}.")"
+  fi
+  if (( AGRADECER == 1 )); then
+    msg thanks_line1; echo
+    msg thanks_line2; echo
+    echo "https://github.com/rogercrocha/smb-wizard-for-linux"
+  fi
+}
+
+# cabecalho: a caixa do topo, com o nome e a versão
+cabecalho() {
+  local sub larg=46 a b c d h v
+  sub="$(t 'Pastas do NAS neste computador' 'NAS folders on this computer')"
+  if [[ "$S_LINHA" == "─" ]]; then a="╭" b="╮" c="╰" d="╯" h="─" v="│"; else a="+" b="+" c="+" d="+" h="-" v="|"; fi
+  local traco="" i
+  for (( i = 0; i < larg; i++ )); do traco+="$h"; done
+  printf '%s%s%s%s%s\n' "$C_CIANO" "$a" "$traco" "$b" "$C_0"
+  printf '%s%s%s  %s%-*s%s%s%s%s\n' "$C_CIANO" "$v" "$C_0" "$C_B" $((larg - 2)) "smb-wizard $VERSION" "$C_0" "$C_CIANO" "$v" "$C_0"
+  printf '%s%s%s  %s%*s%s%s%s\n' "$C_CIANO" "$v" "$C_0" "$sub" $((larg - 2 - ${#sub})) '' "$C_CIANO" "$v" "$C_0"
+  printf '%s%s%s%s%s\n' "$C_CIANO" "$c" "$traco" "$d" "$C_0"
+}
+
+# --no-clear vale para o assistente: tira da lista antes das opções de linha.
+# --no-clear applies to the wizard: take it out before the command-line options.
+SEM_LIMPAR=0
+_args=()
+for _a in "$@"; do
+  if [[ "$_a" == --no-clear ]]; then SEM_LIMPAR=1; else _args+=("$_a"); fi
+done
+set -- ${_args[@]+"${_args[@]}"}
+
 if (( $# > 0 )); then
   CLI_GUARD=0; CLI_OWNER=""; CLI_REMOUNT=0; CLI_INSTALL=0
   while (( $# > 0 )); do
@@ -4684,41 +5501,50 @@ fi
 # the menu scrolls it away.
 verificar_dependencias || { echo; read -rp "$(msg press_enter)" _; }
 
+set -E
+trap sair_tela EXIT
+trap 'exit 130' INT TERM
+trap 'ERRO_ONDE="${FUNCNAME[0]:-main}, $(t linha line) $LINENO"' ERR
+entrar_tela
+
 while true; do
-  echo
-  echo "╔══════════════════════════════════════════════╗"
-  printf "║  %-44s║\n" "smb-wizard $VERSION"
-  printf "║  %-44s║\n" "$(t 'Pastas do NAS neste computador' 'NAS folders on this computer')"
-  echo "╚══════════════════════════════════════════════╝"
-  echo
+  TRILHA=""
+  if (( TELA_ALT == 1 )); then tela; else echo; cabecalho; echo; fi
   linha_estado
   echo
   say "O que você quer fazer?" "What would you like to do?"
-  menu_select \
-    "$(t 'Conectar pastas do NAS ou de outro computador' 'Connect folders from a NAS or another computer')" \
-    "$(t 'Ver minhas pastas conectadas' 'See my connected folders')" \
-    "$(t 'Mudar uma pasta conectada' 'Change a connected folder')" \
-    "$(t 'Desconectar pastas' 'Disconnect folders')" \
-    "$(t 'Verificar e consertar' 'Check and fix')" \
-    "$(t 'Avançado (modo manual)' 'Advanced (manual mode)')" \
-    "$(t 'Sair' 'Exit')"
+  # A opção de atualizar só aparece quando há pasta antiga; as escolhas são
+  # tratadas pelo nome, não pela posição.
+  # The update option only shows when there is an old folder; choices are
+  # handled by name, not by position.
+  OP_ATUALIZAR="$(t "Atualizar as pastas antigas (${#ANTIGAS[@]})" "Update old folders (${#ANTIGAS[@]})")"
+  opcoes=(
+    "$(t 'Conectar pastas do NAS ou de outro computador' 'Connect folders from a NAS or another computer')"
+    "$(t 'Ver minhas pastas conectadas' 'See my connected folders')"
+    "$(t 'Mudar uma pasta conectada' 'Change a connected folder')"
+    "$(t 'Desconectar pastas' 'Disconnect folders')"
+    "$(t 'Verificar e consertar' 'Check and fix')"
+  )
+  (( ${#ANTIGAS[@]} > 0 )) && opcoes+=("$OP_ATUALIZAR")
+  opcoes+=("$(t 'Avançado (modo manual)' 'Advanced (manual mode)')" "$(t 'Sair' 'Exit')")
+  menu_select "${opcoes[@]}"
+  escolha="$SELECTED_INDEX"
+  if (( escolha > 5 )); then
+    if [[ "$SELECTED_LABEL" == "$OP_ATUALIZAR" ]]; then escolha=8
+    elif (( escolha == ${#opcoes[@]} )); then escolha=7
+    else escolha=6; fi
+  fi
 
-  case "$SELECTED_INDEX" in
-    1) assistente_conectar ;;
-    2) ver_pastas ;;
-    3) assistente_mudar ;;
-    4) assistente_desconectar ;;
-    5) assistente_consertar ;;
-    6) menu_avancado; continue ;;
-    7)
-      echo
-      msg thanks_line1; echo
-      msg thanks_line2; echo
-      echo "https://github.com/rogercrocha/smb-wizard-for-linux"
-      echo
-      exit 0
-      ;;
-    0) msg leaving; echo; exit 0 ;;
+  case "$escolha" in
+    1) TRILHA="$(t 'Conectar' 'Connect')"; tela "$TRILHA"; assistente_conectar ;;
+    2) TRILHA="$(t 'Minhas pastas' 'My folders')"; tela "$TRILHA"; ver_pastas ;;
+    3) TRILHA="$(t 'Mudar' 'Change')"; tela "$TRILHA"; assistente_mudar ;;
+    4) TRILHA="$(t 'Desconectar' 'Disconnect')"; tela "$TRILHA"; assistente_desconectar ;;
+    5) TRILHA="$(t 'Verificar e consertar' 'Check and fix')"; tela "$TRILHA"; assistente_consertar ;;
+    6) TRILHA="$(t 'Avançado' 'Advanced')"; menu_avancado; continue ;;
+    7) AGRADECER=1; exit 0 ;;
+    8) TRILHA="$(t 'Atualizar' 'Update')"; tela "$TRILHA"; assistente_atualizar ;;
+    0) exit 0 ;;
   esac
 
   echo

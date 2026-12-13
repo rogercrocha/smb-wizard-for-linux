@@ -18,6 +18,11 @@ Bilingual (English / Portuguese) wizard that connects folders from a NAS or anot
 - A real wizard: finds the NAS on the network, checks the password, lets you tick the folders, asks who may open them and whether Docker uses them, and explains the plan in plain sentences before writing anything. See [Usage](#usage).
 - When it finds nothing, it investigates why and says it in plain words, with the steps for the brand it recognises (Synology, QNAP, WD My Cloud, TrueNAS, Unraid, OpenMediaVault, Asustor, TerraMaster, UGREEN, Buffalo, Netgear ReadyNAS, router USB storage, Windows, Mac). See [When the NAS is not found](#when-the-nas-is-not-found).
 - *Check and fix* finds folders that are stuck, connected the old way or open to every user, and fixes them with one confirmation.
+- Finds folders made by version 1.x (boot-blocking modes, `noperm`, wait services, a fixed SMB version, an IP when the NAS has a name) and offers to update them: guard or on demand, an owner, the name and the negotiated version only after a test mount works, with a backup in `/etc/smb-wizard/backup`. Every unit now opens with two comment lines, `# Mount made by https://github.com/rogercrocha/smb-wizard-for-linux` and `# Ver.: x.x.x`, so the wizard knows for sure which version wrote it; units marked 2.0 or later are never treated as old, even with a wait mode or a fixed SMB version chosen under *Advanced*.
+- On demand mode for laptops and the Steam Deck: the folder connects only when it is opened and lets go after 10 idle minutes, so nothing hangs away from home. See [On demand](#on-demand-laptops-and-the-steam-deck).
+- When a folder connects but opens empty, it asks the NAS what it shows there for the same user and explains the likely cause (no read permission, wrong folder, a stale connection) instead of just saying "success". See [A folder opens empty](#a-folder-opens-empty).
+- Old devices that only speak SMB 1.0 are detected and connected after a clear security warning; when a mount is refused over the protocol version, the wizard tries 3.1.1, 3.0, 2.1, 2.0 and 1.0 and keeps the first that works. See [Old SMB 1.0 devices](#old-smb-10-devices).
+- Terminal only, on purpose: no GUI toolkit, so it runs the same on any distribution, over SSH and in the Steam Deck's console. Colours and symbols make it easy to read, and turn off on their own with `NO_COLOR`, outside a terminal or without a UTF-8 locale. Like `less` and `htop`, it runs on the terminal's alternate screen: each step starts on a clean screen with the header and a trail of where you are, and on exit your terminal is back exactly as it was, followed by a summary of what was done (folders, commands to check them, log path) that stays in the scrollback. `--no-clear` keeps the old scrolling output.
 
 - Uses the server's name instead of its address whenever the name resolves, and explains in plain words what to reserve on the router when only an address is available. The manual flows under *Advanced* also print three short recommendations first. See [Addressing the server](#addressing-the-server).
 - Checks its dependencies on startup, says what each one is for, and offers to install whatever is missing with the system's own package manager. See [Dependency check](#dependency-check).
@@ -94,6 +99,20 @@ and systemd are essential, and without them the wizard still lists, edits and
 deletes existing mounts — it just says so instead of failing later.
 
 ### Addressing the server
+
+You do not need the NAS's IP address. A name works as well, and usually better,
+because it keeps working when the router hands out a new address:
+
+```
+nas.local          # mDNS name most NAS devices announce (Synology: <name>.local)
+diskstation.local
+192.168.1.20       # also fine, but reserve it on the router
+```
+
+When the wizard finds the NAS by scanning, it shows the name next to the
+address and uses the name whenever it resolves. If you type a name that does
+not resolve, *When the NAS is not found* says why and offers the address
+instead.
 
 The manual flows under *Advanced* start by printing three recommendations — reserve the server's IP or mount by name,
 prefer share names without spaces or accents, and use a waiting boot mode when
@@ -285,6 +304,7 @@ example — where services started at boot expect the share to already be there.
 | **Do not wait** | `nofail` + `WantedBy=multi-user.target`, `TimeoutSec=30` | Boot never waits; the mount comes up in the background. Same behaviour as previous versions. |
 | **Wait, but continue if it fails** | `nofail` + `Before=`/`WantedBy=remote-fs.target`, timeout you choose | Boot waits for the mount attempt to finish, up to the timeout. If the server is down, boot carries on normally. |
 | **Wait and require success** | no `nofail` + `Before=`/`RequiredBy=remote-fs.target`, timeout you choose | Boot waits, and a failed mount fails `remote-fs.target`, so the system finishes booting in a `degraded` state. |
+| **On demand** | `.mount` without `[Install]` + `.automount` with `TimeoutIdleSec=600`, `WantedBy=multi-user.target` | Nothing is mounted at boot. The share mounts the first time the folder is opened and lets go after 10 idle minutes. See [On demand](#on-demand-laptops-and-the-steam-deck). |
 
 For the two waiting modes the wizard also:
 
@@ -357,6 +377,43 @@ sudo ./smb-wizard.sh --guard-all
 
 `sudo ./smb-wizard.sh --install-guard` rewrites the guard script and units
 (useful after updating the wizard).
+
+### On demand (laptops and the Steam Deck)
+
+The wizard asks whether this computer always stays on the NAS's network. If it
+does not (a laptop, a Steam Deck), the folders are connected on demand: systemd
+keeps an `.automount` watching the folder, and the share is mounted only when
+something opens it. After 10 minutes without use it lets go. Away from home,
+opening the folder just fails after a few seconds; boot, sleep and the file
+manager never hang waiting for a NAS that is not there.
+
+Switching an existing folder to on demand (*Change a connected folder* > *When
+it connects*) unmounts it first, because systemd refuses to start an automount
+over a path that is already mounted, and stops and restarts whatever depends on
+it. Services that waited for the folder stop waiting, so they do not fail every
+time the computer is away.
+
+### A folder opens empty
+
+When a folder connects but shows no files, the wizard does not just say
+"success". It asks the NAS, with the same user, what it lists in that folder:
+
+- the NAS refuses: that user has no read permission on the folder (on Synology,
+  *Control Panel > Shared Folder > Edit > Permissions*);
+- the NAS lists files: the connection is stale; *Check and fix* reconnects it;
+- the NAS lists nothing too: the folder really is empty, or that user cannot
+  see what is inside; check it is the right folder and its permissions.
+
+### Old SMB 1.0 devices
+
+Some old NAS boxes, routers with USB storage and media players only speak SMB
+1.0, which today's Linux refuses by default. If listing the folders fails over
+the protocol, the wizard tries again allowing 1.0; if a mount is refused over
+the version (`error(95)` or `error(112)`), it tries 3.1.1, 3.0, 2.1, 2.0 and 1.0
+on a temporary folder and keeps the first that works. It never does this after
+a password error, so a wrong password is not repeated five times. SMB 1.0 is
+used only after a warning (it was the way in for WannaCry) and your yes; turning
+on SMB2 or SMB3 on the device is always the better fix.
 
 ### Permissions
 
@@ -579,6 +636,11 @@ Assistente bilíngue (português / inglês) que conecta pastas de um NAS ou de o
 - Um assistente de verdade: acha o NAS na rede, confere a senha, deixa marcar as pastas, pergunta quem pode abri-las e se o Docker as usa, e explica o plano em frases antes de gravar qualquer coisa. Veja [Uso](#uso).
 - Quando não acha nada, investiga o motivo e explica em palavras simples, com o passo a passo da marca que reconhecer (Synology, QNAP, WD My Cloud, TrueNAS, Unraid, OpenMediaVault, Asustor, TerraMaster, UGREEN, Buffalo, Netgear ReadyNAS, HD na USB do roteador, Windows, Mac). Veja [Quando o NAS não aparece](#quando-o-nas-não-aparece).
 - *Verificar e consertar* acha pastas travadas, conectadas do jeito antigo ou abertas a todos os usuários, e conserta com uma confirmação só.
+- Acha as pastas feitas pela versão 1.x (modos que seguram o boot, `noperm`, serviço de espera, versão do SMB fixa, IP quando o NAS tem nome) e oferece atualizá-las: guardião ou sob demanda, um dono, o nome e a versão negociada só depois de uma montagem de teste funcionar, com cópia em `/etc/smb-wizard/backup`. Toda unidade passa a abrir com duas linhas de comentário, `# Montagem feita pelo https://github.com/rogercrocha/smb-wizard-for-linux` e `# Ver.: x.x.x`, para o wizard saber com certeza qual versão a escreveu; unidades marcadas com 2.0 ou mais nunca são tratadas como antigas, mesmo com modo de espera ou versão do SMB fixa escolhidos no *Avançado*.
+- Modo sob demanda para notebook e Steam Deck: a pasta conecta só quando é aberta e se solta depois de 10 minutos sem uso, então nada trava fora de casa. Veja [Sob demanda](#sob-demanda-notebook-e-steam-deck).
+- Quando uma pasta conecta mas abre vazia, pergunta ao NAS o que ele mostra ali para o mesmo usuário e explica a causa provável (sem permissão de leitura, pasta errada, conexão velha), em vez de só dizer "sucesso". Veja [A pasta abre vazia](#a-pasta-abre-vazia).
+- Aparelhos antigos que só falam SMB 1.0 são reconhecidos e conectados depois de um aviso de segurança claro; quando a montagem é recusada pela versão do protocolo, o wizard tenta 3.1.1, 3.0, 2.1, 2.0 e 1.0 e fica com a primeira que funcionar. Veja [Aparelhos antigos com SMB 1.0](#aparelhos-antigos-com-smb-10).
+- Só terminal, de propósito: sem biblioteca gráfica, roda igual em qualquer distribuição, por SSH e no console do Steam Deck. Cores e símbolos facilitam a leitura e se desligam sozinhos com `NO_COLOR`, fora de um terminal ou sem locale UTF-8. Como o `less` e o `htop`, roda na tela alternativa do terminal: cada etapa começa numa tela limpa, com o cabeçalho e a trilha de onde você está, e ao sair o terminal volta exatamente como estava, seguido de um resumo do que foi feito (pastas, comandos para conferir, registro), que fica no histórico. `--no-clear` mantém a saída rolando como antes.
 
 - Usa o nome do servidor em vez do endereço sempre que o nome resolve, e explica em palavras simples o que reservar no roteador quando só há o endereço. Os fluxos manuais do *Avançado* também mostram antes três recomendações curtas. Veja [Endereçando o servidor](#endereçando-o-servidor).
 - Checa as dependências ao iniciar, diz para que serve cada uma e oferece instalar o que estiver faltando com o gerenciador de pacotes do próprio sistema. Veja [Checagem de dependências](#checagem-de-dependências).
@@ -655,6 +717,19 @@ esperado é reportado em vez de presumido. Recusar não tem problema: só
 e exclui montagens existentes — ele apenas avisa, em vez de falhar mais adiante.
 
 ### Endereçando o servidor
+
+Você não precisa do endereço IP do NAS. O nome funciona igual, e em geral
+melhor, porque continua valendo quando o roteador dá um endereço novo:
+
+```
+nas.local          # nome mDNS que a maioria dos NAS anuncia (Synology: <nome>.local)
+diskstation.local
+192.168.1.20       # também serve, mas reserve o endereço no roteador
+```
+
+Quando acha o NAS pela busca na rede, o wizard mostra o nome ao lado do
+endereço e usa o nome sempre que ele funciona. Se você digitar um nome que não
+resolve, *Quando o NAS não aparece* explica o motivo e oferece o endereço.
 
 Os fluxos manuais do *Avançado* começam mostrando três recomendações — reserve o IP do servidor ou
 monte por nome, prefira nomes de compartilhamento sem espaços e sem acentos, e
@@ -851,6 +926,7 @@ encontrar o compartilhamento montado.
 | **Não esperar** | `nofail` + `WantedBy=multi-user.target`, `TimeoutSec=30` | O boot nunca espera; a montagem sobe em segundo plano. Mesmo comportamento das versões anteriores. |
 | **Esperar, mas seguir se falhar** | `nofail` + `Before=`/`WantedBy=remote-fs.target`, tempo que você escolher | O boot aguarda a tentativa de montagem terminar, até o tempo limite. Se o servidor estiver fora do ar, o boot segue normalmente. |
 | **Esperar e exigir sucesso** | sem `nofail` + `Before=`/`RequiredBy=remote-fs.target`, tempo que você escolher | O boot aguarda e, se a montagem falhar, o `remote-fs.target` falha junto: o sistema termina o boot em estado `degraded`. |
+| **Sob demanda** | `.mount` sem `[Install]` + `.automount` com `TimeoutIdleSec=600`, `WantedBy=multi-user.target` | Nada é montado no boot. O compartilhamento monta na primeira vez que a pasta é aberta e se solta depois de 10 minutos sem uso. Veja [Sob demanda](#sob-demanda-notebook-e-steam-deck). |
 
 Nos dois modos de espera o wizard também:
 
@@ -927,6 +1003,43 @@ sudo ./smb-wizard.sh --guard-all
 
 `sudo ./smb-wizard.sh --install-guard` regrava o script e as unidades do guardião
 (útil depois de atualizar o wizard).
+
+### Sob demanda (notebook e Steam Deck)
+
+O wizard pergunta se este computador fica sempre na rede do NAS. Se não fica
+(um notebook, um Steam Deck), as pastas são conectadas sob demanda: o systemd
+mantém uma `.automount` vigiando a pasta, e o compartilhamento só é montado
+quando alguém a abre. Depois de 10 minutos sem uso, ele se solta. Fora de casa,
+abrir a pasta só dá erro depois de alguns segundos; o boot, a suspensão e o
+gerenciador de arquivos nunca ficam travados esperando um NAS que não está lá.
+
+Passar uma pasta que já existe para sob demanda (*Mudar uma pasta conectada* >
+*Quando conecta*) desmonta a pasta antes, porque o systemd recusa ligar uma
+automount sobre um caminho já montado, e para e religa o que depende dela. Os
+serviços que esperavam pela pasta deixam de esperar, para não falharem toda vez
+que o computador estiver fora.
+
+### A pasta abre vazia
+
+Quando uma pasta conecta mas não mostra arquivos, o wizard não diz só
+"sucesso". Ele pergunta ao NAS, com o mesmo usuário, o que há naquela pasta:
+
+- o NAS recusa: esse usuário não tem permissão de leitura nela (no Synology,
+  *Painel de Controle > Pasta compartilhada > Editar > Permissões*);
+- o NAS lista arquivos: a conexão ficou velha; *Verificar e consertar* reconecta;
+- o NAS também não lista nada: a pasta está mesmo vazia, ou esse usuário não
+  enxerga o que há dentro; confira se é a pasta certa e as permissões dela.
+
+### Aparelhos antigos com SMB 1.0
+
+Alguns NAS antigos, roteadores com HD na USB e media players só falam SMB 1.0,
+que o Linux de hoje recusa por padrão. Se a listagem das pastas falhar pelo
+protocolo, o wizard tenta de novo aceitando o 1.0; se a montagem for recusada
+pela versão (`error(95)` ou `error(112)`), ele tenta 3.1.1, 3.0, 2.1, 2.0 e 1.0
+numa pasta temporária e fica com a primeira que funcionar. Nunca faz isso
+depois de erro de senha, para não repetir uma senha errada cinco vezes. O SMB
+1.0 só é usado depois de um aviso (foi a porta do WannaCry) e do seu sim; ligar
+o SMB2 ou SMB3 no aparelho é sempre a solução melhor.
 
 ### Permissões
 
